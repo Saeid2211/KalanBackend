@@ -1,0 +1,11 @@
+# Secrets and runtime state
+config.json
+data/
+public/pool.json
+public/pool.sig
+*.pem
+*.key
+.env
+.venv/
+__pycache__/
+*.py[cod]

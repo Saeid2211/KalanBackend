@@ -1,0 +1,138 @@
+"""REAL reachability checks: every candidate gets its own local mixed inbound inside ONE sing-box process,
+and curl goes through it. This is what a TCP ping cannot tell you (the proxy may accept connections but pass nothing)."""
+import json
+import os
+import re
+import socket
+import statistics
+import subprocess
+import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+from . import links, scoring
+
+
+class Checker:
+    def __init__(self, cfg, log=print):
+        self.cfg = cfg
+        self.log = log
+
+    # ---- hooks (replaced in tests) -------------------------------------------------------------
+    def _curl(self, port, url, timeout, upload_file=None):
+        """-> (ok, seconds, bytes_per_second). Goes through the proxy listening on 127.0.0.1:port."""
+        args = [self.cfg["curl"], "-sS", "-o", "/dev/null", "-x", "socks5h://127.0.0.1:%d" % port,
+                "--max-time", str(timeout), "-w", "%{http_code} %{time_total} %{speed_download} %{speed_upload}"]
+        if upload_file:
+            args += ["--data-binary", "@" + upload_file]
+        try:
+            r = subprocess.run(args + [url], capture_output=True, text=True, timeout=timeout + 5)
+            code, t, down, up = r.stdout.strip().split()[:4]
+            rate = float(up) if upload_file else float(down)
+            ok = 200 <= int(code) < 400 or (rate > 0 and int(code) != 0)
+            return ok, float(t), rate
+        except Exception:
+            return False, 0.0, 0.0
+
+    def _start(self, path):
+        return subprocess.Popen([self.cfg["singbox"], "run", "-c", path], stdout=subprocess.DEVNULL,
+                                stderr=subprocess.PIPE, start_new_session=True)
+
+    def _check_config(self, path):
+        r = subprocess.run([self.cfg["singbox"], "check", "-c", path], capture_output=True, text=True)
+        return r.returncode == 0, (r.stderr or "") + (r.stdout or "")
+
+    # ---- config -----------------------------------------------------------------------------
+    def _build(self, items):
+        base = self.cfg["base_port"]
+        obs, ins, rules, kept = [], [], [], []
+        for it in items:
+            i = len(kept)
+            ob = links.outbound(it["link"], "o%d" % i)
+            if ob is None:
+                continue
+            kept.append((it, base + i))
+            obs.append(ob)
+            ins.append({"type": "mixed", "tag": "in%d" % i, "listen": "127.0.0.1", "listen_port": base + i})
+            rules.append({"inbound": ["in%d" % i], "action": "route", "outbound": "o%d" % i})
+        cfg = {"log": {"level": "error"}, "dns": {"servers": [{"type": "local", "tag": "local"}]},
+               "inbounds": ins, "outbounds": obs + [{"type": "direct", "tag": "direct"}],
+               "route": {"rules": rules, "final": "direct", "default_domain_resolver": "local"}}
+        return cfg, kept
+
+    def _measure(self, port, upload_file):
+        c = self.cfg
+        times, ok_n = [], 0
+        for _ in range(c["probe_count"]):
+            ok, t, _ = self._curl(port, c["targets"][0], c["probe_timeout"])
+            if ok:
+                ok_n += 1
+                times.append(t * 1000.0)
+        ratio = ok_n / float(c["probe_count"])
+        m = {"ok_ratio": ratio, "loss": round(1 - ratio, 3), "median_ms": statistics.median(times) if times else None,
+             "jitter_ms": statistics.pstdev(times) if len(times) > 1 else 0.0,
+             "speed_mbps": None, "upload_mbps": None, "dest_ok": False}
+        if ratio >= 0.6:
+            m["dest_ok"] = all(self._curl(port, u, c["probe_timeout"])[0] for u in c["targets"][1:])
+            if m["dest_ok"]:
+                ok, _, rate = self._curl(port, c["speed_url"], 12)
+                if rate > 0:
+                    m["speed_mbps"] = rate * 8 / 1e6
+                if upload_file:
+                    ok, _, rate = self._curl(port, c["upload_url"], 10, upload_file)
+                    if rate > 0:
+                        m["upload_mbps"] = rate * 8 / 1e6
+        return m
+
+    def _wait_ports(self, proc, ports, timeout=15):
+        end = time.time() + timeout
+        while time.time() < end:
+            if proc.poll() is not None:
+                raise RuntimeError("sing-box exited: " + (proc.stderr.read().decode("utf-8", "replace")[:500] if proc.stderr else ""))
+            try:
+                socket.create_connection(("127.0.0.1", ports[-1]), 0.5).close()
+                return
+            except OSError:
+                time.sleep(0.3)
+        raise RuntimeError("sing-box did not open its ports")
+
+    # ---- public ------------------------------------------------------------------------------
+    def run_batch(self, items):
+        """items: list of server dicts (with 'link','id','proto'). Returns {id: (metrics, score)}; untestable ones are absent."""
+        bad = set()
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "c.json")
+            for _ in range(25):
+                cfg, kept = self._build([i for i in items if i["id"] not in bad])
+                if not kept:
+                    return {}
+                with open(path, "w") as f:
+                    json.dump(cfg, f)
+                ok, msg = self._check_config(path)
+                if ok:
+                    break
+                m = re.search(r"outbounds?\[(?:o)?(\d+)\]", msg)
+                if not m or int(m.group(1)) >= len(kept):
+                    raise RuntimeError("sing-box rejected config: " + msg[:300])
+                bad.add(kept[int(m.group(1))][0]["id"])
+            else:
+                raise RuntimeError("too many invalid servers in batch")
+            upload_file = os.path.join(td, "up.bin")
+            with open(upload_file, "wb") as f:
+                f.write(b"\0" * 1_500_000)
+            proc = self._start(path)
+            try:
+                self._wait_ports(proc, [p for _, p in kept])
+                with ThreadPoolExecutor(max_workers=self.cfg["parallel"]) as ex:
+                    futs = {it["id"]: (it, ex.submit(self._measure, port, upload_file)) for it, port in kept}
+                    out = {}
+                    for sid, (it, fut) in futs.items():
+                        m = fut.result()
+                        out[sid] = (m, scoring.score(m, it["proto"], it["link"]))
+                return out
+            finally:
+                proc.terminate()
+                try:
+                    proc.wait(5)
+                except Exception:
+                    proc.kill()

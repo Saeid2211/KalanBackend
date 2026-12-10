@@ -1,0 +1,16 @@
+[Unit]
+Description=KALAN backend
+After=network-online.target
+
+[Service]
+User=kalan
+WorkingDirectory=/opt/kalan
+ExecStart=/opt/kalan/venv/bin/python -m kalan run --config /opt/kalan/config.json
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+ProtectSystem=full
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

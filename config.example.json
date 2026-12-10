@@ -1,0 +1,8 @@
+{
+  "listen": "127.0.0.1",
+  "port": 8787,
+  "admin_token": "CHANGE-ME-long-random-string",
+  "api_keys": ["CHANGE-ME-app-key"],
+  "interval_minutes": 20,
+  "singbox": "/usr/local/bin/sing-box"
+}

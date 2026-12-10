@@ -1,0 +1,9 @@
+# TLS + a static mirror of the signed pool (so the app still works if the API process is down)
+api.example.com {
+    reverse_proxy 127.0.0.1:8787
+}
+static.example.com {
+    root * /opt/kalan/public
+    file_server
+    header Cache-Control "public, max-age=300"
+}
