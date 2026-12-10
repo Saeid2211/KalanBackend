@@ -1,6 +1,7 @@
 """REAL reachability checks: every candidate gets its own local mixed inbound inside ONE sing-box process,
 and curl goes through it. This is what a TCP ping cannot tell you (the proxy may accept connections but pass nothing)."""
 import json
+import ipaddress
 import os
 import re
 import socket
@@ -33,6 +34,47 @@ class Checker:
             return ok, float(t), rate if ok else 0.0
         except Exception:
             return False, 0.0, 0.0
+
+    def _curl_body(self, port, url, timeout):
+        """Return the HTTP response body through this exact proxy."""
+        args = [self.cfg["curl"], "-sS", "-f",
+                "-x", "socks5h://127.0.0.1:%d" % port,
+                "--max-time", str(timeout)]
+        try:
+            r = subprocess.run(args + [url], capture_output=True, text=True,
+                               timeout=timeout + 5)
+            if r.returncode != 0:
+                return None
+            body = r.stdout.strip()
+            return body[:8192] if body else None
+        except Exception:
+            return None
+
+    def _egress_identity(self, port, url, timeout):
+        """Read and validate the exit IP and country from Cloudflare Trace."""
+        body = self._curl_body(port, url, timeout)
+        if not body:
+            return None, None
+
+        fields = {}
+        for line in body.splitlines():
+            if "=" in line:
+                key, value = line.split("=", 1)
+                fields[key.strip()] = value.strip()
+
+        exit_ip = None
+        raw_ip = fields.get("ip", "")
+        try:
+            if raw_ip:
+                exit_ip = str(ipaddress.ip_address(raw_ip))
+        except ValueError:
+            pass
+
+        country = fields.get("loc", "").upper()
+        if not re.fullmatch(r"[A-Z]{2}", country):
+            country = None
+
+        return exit_ip, country
 
     def _start(self, path):
         return subprocess.Popen([self.cfg["singbox"], "run", "-c", path], stdout=subprocess.DEVNULL,
@@ -71,10 +113,18 @@ class Checker:
         ratio = ok_n / float(c["probe_count"])
         m = {"ok_ratio": ratio, "loss": round(1 - ratio, 3), "median_ms": statistics.median(times) if times else None,
              "jitter_ms": statistics.pstdev(times) if len(times) > 1 else 0.0,
-             "speed_mbps": None, "upload_mbps": None, "dest_ok": False}
+             "speed_mbps": None, "upload_mbps": None, "dest_ok": False,
+             "exit_ip": None, "exit_country": None}
         if ratio >= 0.6:
             m["dest_ok"] = all(self._curl(port, u, c["probe_timeout"])[0] for u in c["targets"][1:])
             if m["dest_ok"]:
+                identity_url = c.get("identity_url")
+                if not identity_url and len(c.get("targets", [])) > 1:
+                    identity_url = c["targets"][1]
+                if identity_url:
+                    m["exit_ip"], m["exit_country"] = self._egress_identity(
+                        port, identity_url, c["probe_timeout"])
+
                 ok, _, rate = self._curl(port, c["speed_url"], 12)
                 if ok and rate > 0:
                     m["speed_mbps"] = rate * 8 / 1e6

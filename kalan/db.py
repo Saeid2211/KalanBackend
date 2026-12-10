@@ -8,7 +8,8 @@ CREATE TABLE IF NOT EXISTS servers(
   id TEXT PRIMARY KEY, link TEXT, proto TEXT, host TEXT, port INTEGER, name TEXT,
   first_seen REAL, last_seen REAL, last_check REAL DEFAULT 0, last_ok REAL DEFAULT 0,
   fail_streak INTEGER DEFAULT 0, checks INTEGER DEFAULT 0, oks INTEGER DEFAULT 0,
-  score REAL DEFAULT 0, ping INTEGER, jitter INTEGER, loss REAL, speed REAL, upload REAL, dest_ok INTEGER DEFAULT 0);
+  score REAL DEFAULT 0, ping INTEGER, jitter INTEGER, loss REAL, speed REAL, upload REAL,
+  dest_ok INTEGER DEFAULT 0, exit_ip TEXT, exit_country TEXT);
 CREATE TABLE IF NOT EXISTS history(server_id TEXT, ts REAL, ok INTEGER, ping INTEGER, speed REAL, score REAL);
 CREATE INDEX IF NOT EXISTS h_ts ON history(ts);
 CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
@@ -21,6 +22,14 @@ class DB:
         self.c = sqlite3.connect(path, check_same_thread=False)
         self.c.row_factory = sqlite3.Row
         self.c.executescript(SCHEMA)
+
+        # Migrate databases created by earlier backend versions.
+        columns = {r["name"] for r in self.c.execute("PRAGMA table_info(servers)").fetchall()}
+        if "exit_ip" not in columns:
+            self.c.execute("ALTER TABLE servers ADD COLUMN exit_ip TEXT")
+        if "exit_country" not in columns:
+            self.c.execute("ALTER TABLE servers ADD COLUMN exit_country TEXT")
+        self.c.commit()
 
     def q(self, sql, args=()):
         with self.lock:
@@ -51,9 +60,10 @@ class DB:
             if ok:
                 self.c.execute(
                     "UPDATE servers SET last_check=?, last_ok=?, fail_streak=0, checks=checks+1, oks=oks+1, score=?, ping=?, "
-                    "jitter=?, loss=?, speed=?, upload=?, dest_ok=? WHERE id=?",
+                    "jitter=?, loss=?, speed=?, upload=?, dest_ok=?, exit_ip=?, exit_country=? WHERE id=?",
                     (now, now, score, int(m.get("median_ms") or 0), int(m.get("jitter_ms") or 0), m.get("loss"),
-                     m.get("speed_mbps"), m.get("upload_mbps"), 1 if m.get("dest_ok") else 0, sid))
+                     m.get("speed_mbps"), m.get("upload_mbps"), 1 if m.get("dest_ok") else 0,
+                     m.get("exit_ip"), m.get("exit_country"), sid))
             else:
                 self.c.execute("UPDATE servers SET last_check=?, fail_streak=fail_streak+1, checks=checks+1, score=0, dest_ok=0 WHERE id=?",
                                (now, sid))

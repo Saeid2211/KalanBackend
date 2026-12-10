@@ -22,6 +22,7 @@ DEFAULTS = {
         "https://www.gstatic.com/generate_204",
         "https://www.cloudflare.com/cdn-cgi/trace",
     ],
+    "identity_url": "https://www.cloudflare.com/cdn-cgi/trace",
     "speed_url": "https://speed.cloudflare.com/__down?bytes=5000000",
     "upload_url": "https://speed.cloudflare.com/__up",
     "probe_count": 5,

@@ -12,6 +12,7 @@ def build_doc(cfg, db, pool):
         "valid_until": now + int(cfg["pool_valid_hours"] * 3600),
         "servers": [{
             "id": s["id"], "link": s["link"], "name": s["name"], "proto": s["proto"],
+            "exit_ip": s.get("exit_ip"), "exit_country": s.get("exit_country"),
             "ping": s["ping"], "jitter": s["jitter"], "loss": s["loss"],
             "speed": s["speed"], "upload": s["upload"], "score": s["score"], "checked": int(s["last_check"]),
         } for s in pool],

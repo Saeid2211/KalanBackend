@@ -175,6 +175,20 @@ class CheckerTest(unittest.TestCase):
                 self.assertEqual(ok, expected)
                 self.assertEqual(rate > 0, expected)
 
+    def test_cloudflare_trace_extracts_valid_exit_identity(self):
+        checker = Checker({"curl": "curl"})
+        checker._curl_body = lambda port, url, timeout: "ip=1.1.1.1\nloc=US\n"
+        self.assertEqual(
+            checker._egress_identity(1234, "https://www.cloudflare.com/cdn-cgi/trace", 3),
+            ("1.1.1.1", "US"),
+        )
+
+        checker._curl_body = lambda port, url, timeout: "ip=not-an-ip\nloc=USA\n"
+        self.assertEqual(
+            checker._egress_identity(1234, "https://www.cloudflare.com/cdn-cgi/trace", 3),
+            (None, None),
+        )
+
     def test_batch_prunes_and_scores(self):
         with tempfile.TemporaryDirectory() as d:
             cfg = mkcfg(d)
@@ -197,7 +211,9 @@ class Api(unittest.TestCase):
             db = DB(os.path.join(d, "t.db"))
             p = links.parse(REALITY)
             db.upsert_seen([p])
-            db.record(p["id"], dict(ok_ratio=1, median_ms=150, jitter_ms=5, loss=0, speed_mbps=9, upload_mbps=2, dest_ok=True), 91.0)
+            db.record(p["id"], dict(ok_ratio=1, median_ms=150, jitter_ms=5, loss=0,
+                                      speed_mbps=9, upload_mbps=2, dest_ok=True,
+                                      exit_ip="1.1.1.1", exit_country="US"), 91.0)
             _, pub = signing.generate(os.path.join(d, "k"))
             priv = signing.load_private(os.path.join(d, "k", "private.pem"))
             doc = publish.build_doc(cfg, db, db.top_pool(cfg))
@@ -215,6 +231,8 @@ class Api(unittest.TestCase):
                 self.assertFalse(signing.verify(pub, body + b" ", sig))
                 j = json.loads(body)
                 self.assertEqual(j["servers"][0]["link"], REALITY)
+                self.assertEqual(j["servers"][0]["exit_ip"], "1.1.1.1")
+                self.assertEqual(j["servers"][0]["exit_country"], "US")
                 self.assertGreater(j["valid_until"], j["generated"])
                 with self.assertRaises(urllib.error.HTTPError) as c:
                     get("/v1/pool")
