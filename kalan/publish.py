@@ -8,7 +8,7 @@ from . import signing
 def build_doc(cfg, db, pool):
     now = int(time.time())
     return {
-        "version": 1, "seq": db.next_seq(), "generated": now,
+        "version": 1, "seq": max(db.next_seq(), now), "generated": now,
         "valid_until": now + int(cfg["pool_valid_hours"] * 3600),
         "servers": [{
             "id": s["id"], "link": s["link"], "name": s["name"], "proto": s["proto"],
