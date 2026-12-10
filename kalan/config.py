@@ -14,7 +14,7 @@ DEFAULTS = {
     "batch_size": 40,
     "parallel": 12,
     "base_port": 21000,
-    "pool_size": 60,
+    "pool_size": 6,
     "max_candidates": 400,
     "per_host_limit": 2,
     "min_score": 50,

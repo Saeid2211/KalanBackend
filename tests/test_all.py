@@ -6,6 +6,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 import urllib.error
 import urllib.request
 
@@ -148,6 +149,32 @@ class FakeChecker(Checker):
 
 
 class CheckerTest(unittest.TestCase):
+    def test_curl_requires_successful_2xx_response(self):
+        checker = Checker({"curl": "curl"})
+        cases = [
+            ("200", 0, True),
+            ("204", 0, True),
+            ("302", 0, False),
+            ("404", 22, False),
+            ("500", 22, False),
+            ("200", 7, False),
+        ]
+
+        for code, exit_code, expected in cases:
+            fake = type("CurlResult", (), {
+                "returncode": exit_code,
+                "stdout": f"{code} 0.1 100000 20000",
+                "stderr": "",
+            })()
+
+            with self.subTest(http=code, exit_code=exit_code):
+                with patch("kalan.checker.subprocess.run", return_value=fake) as mocked:
+                    ok, _, rate = checker._curl(1234, "https://probe.example", 3)
+                    self.assertIn("-f", mocked.call_args.args[0])
+
+                self.assertEqual(ok, expected)
+                self.assertEqual(rate > 0, expected)
+
     def test_batch_prunes_and_scores(self):
         with tempfile.TemporaryDirectory() as d:
             cfg = mkcfg(d)

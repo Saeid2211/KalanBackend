@@ -21,7 +21,7 @@ class Checker:
     # ---- hooks (replaced in tests) -------------------------------------------------------------
     def _curl(self, port, url, timeout, upload_file=None):
         """-> (ok, seconds, bytes_per_second). Goes through the proxy listening on 127.0.0.1:port."""
-        args = [self.cfg["curl"], "-sS", "-o", "/dev/null", "-x", "socks5h://127.0.0.1:%d" % port,
+        args = [self.cfg["curl"], "-sS", "-f", "-o", "/dev/null", "-x", "socks5h://127.0.0.1:%d" % port,
                 "--max-time", str(timeout), "-w", "%{http_code} %{time_total} %{speed_download} %{speed_upload}"]
         if upload_file:
             args += ["--data-binary", "@" + upload_file]
@@ -29,8 +29,8 @@ class Checker:
             r = subprocess.run(args + [url], capture_output=True, text=True, timeout=timeout + 5)
             code, t, down, up = r.stdout.strip().split()[:4]
             rate = float(up) if upload_file else float(down)
-            ok = 200 <= int(code) < 400 or (rate > 0 and int(code) != 0)
-            return ok, float(t), rate
+            ok = r.returncode == 0 and 200 <= int(code) < 300
+            return ok, float(t), rate if ok else 0.0
         except Exception:
             return False, 0.0, 0.0
 
@@ -76,11 +76,11 @@ class Checker:
             m["dest_ok"] = all(self._curl(port, u, c["probe_timeout"])[0] for u in c["targets"][1:])
             if m["dest_ok"]:
                 ok, _, rate = self._curl(port, c["speed_url"], 12)
-                if rate > 0:
+                if ok and rate > 0:
                     m["speed_mbps"] = rate * 8 / 1e6
                 if upload_file:
                     ok, _, rate = self._curl(port, c["upload_url"], 10, upload_file)
-                    if rate > 0:
+                    if ok and rate > 0:
                         m["upload_mbps"] = rate * 8 / 1e6
         return m
 
