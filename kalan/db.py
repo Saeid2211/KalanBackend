@@ -123,7 +123,8 @@ class DB:
                 "upload=CASE WHEN checks>0 AND qualified=1 AND provisional=0 THEN upload ELSE ? END, "
                 "dest_ok=1, qualified=CASE WHEN qualified=1 AND provisional=0 THEN 1 ELSE ? END, "
                 "gate1_ok=?, protocol_ok=?, egress_ok=?, stability_ok=?, throughput_ok=?, "
-                "setup_ms=?, stability_ratio=?, direct_ip=?, exit_ip=?, exit_country=?, "
+                "setup_ms=?, stability_ratio=?, direct_ip=COALESCE(?,direct_ip), "
+                "exit_ip=COALESCE(?,exit_ip), exit_country=COALESCE(?,exit_country), "
                 "validation_version=2, validation_json=?, provisional=CASE WHEN checks>0 AND qualified=1 AND provisional=0 THEN 0 ELSE 1 END "
                 "WHERE id=?",
                 (now, now, score, int(m.get("median_ms") or 0), int(m.get("jitter_ms") or 0),
@@ -166,12 +167,12 @@ class DB:
                     "score=CASE WHEN qualified=1 THEN score ELSE 0 END, "
                     "dest_ok=CASE WHEN qualified=1 THEN 1 ELSE 0 END, "
                     "gate1_ok=?, protocol_ok=?, egress_ok=?, stability_ok=?, throughput_ok=?, "
-                    "setup_ms=?, stability_ratio=?, direct_ip=?, validation_version=2, validation_json=?, "
+                    "setup_ms=?, stability_ratio=?, validation_version=2, validation_json=?, "
                     "provisional=0 WHERE id=?",
                     (now, 1 if m and m.get("gate1_ok") else 0, 1 if m and m.get("protocol_ok") else 0,
                      1 if m and m.get("egress_ok") else 0, 1 if m and m.get("stability_ok") else 0,
                      1 if m and m.get("throughput_ok") else 0, int((m or {}).get("setup_ms") or 0),
-                     (m or {}).get("stability_ratio"), (m or {}).get("direct_ip"), validation, sid),
+                     (m or {}).get("stability_ratio"), validation, sid),
                 )
             self.c.execute(
                 "INSERT INTO history VALUES(?,?,?,?,?,?)",

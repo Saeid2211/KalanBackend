@@ -59,6 +59,50 @@ class ValidatorV2GateTests(unittest.TestCase):
         self.assertEqual(detail["kind"], "udp-awaiting-protocol-handshake")
         self.assertEqual(detail["successes"], 0)
 
+
+    def test_last_known_good_identity_survives_progress_and_failed_recheck(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cfg = config.load(None)
+            cfg["data_dir"] = directory
+            db = DB(os.path.join(directory, "identity.db"))
+            server = links.parse(
+                "vless://11111111-2222-3333-4444-555555555555@identity.example:443?security=tls#identity"
+            )
+            db.upsert_seen([server])
+            good = {
+                "gate1_ok": True, "protocol_ok": True, "dest_ok": True,
+                "egress_ok": True, "stability_ok": True, "throughput_ok": True,
+                "qualified": True, "ok_ratio": 1.0, "median_ms": 100,
+                "jitter_ms": 5, "stability_ratio": 1.0,
+                "speed_mbps": 8.0, "upload_mbps": 1.0,
+                "direct_ip": "9.9.9.9", "exit_ip": "1.1.1.1", "exit_country": "US",
+                "failure_stage": "qualified", "validation_version": 2,
+            }
+            db.record(server["id"], good, 85.0)
+
+            # A qualified refresh with temporarily absent identity fields must not
+            # erase the last-known-good pair stored for the established server.
+            refresh = dict(good, direct_ip=None, exit_ip=None, exit_country=None)
+            db.record_progress(server["id"], refresh, 85.0)
+            row = db.q(
+                "SELECT direct_ip,exit_ip,exit_country FROM servers WHERE id=?",
+                (server["id"],),
+            )[0]
+            self.assertEqual(row["direct_ip"], "9.9.9.9")
+            self.assertEqual(row["exit_ip"], "1.1.1.1")
+            self.assertEqual(row["exit_country"], "US")
+
+            # A later failed sample must also keep the last successful identity.
+            db.record(server["id"], None, 0.0)
+            row = db.q(
+                "SELECT direct_ip,exit_ip,exit_country FROM servers WHERE id=?",
+                (server["id"],),
+            )[0]
+            self.assertEqual(row["direct_ip"], "9.9.9.9")
+            self.assertEqual(row["exit_ip"], "1.1.1.1")
+            self.assertEqual(row["exit_country"], "US")
+
+
     def test_tcp_preflight_requires_three_successful_connections(self):
         checker = Checker(config.load(None))
         with patch("kalan.checker.socket.create_connection") as connect:
