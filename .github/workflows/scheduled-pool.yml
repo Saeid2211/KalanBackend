@@ -1,8 +1,11 @@
 name: KALAN live pool
 
 on:
+  # GitHub Actions scheduled workflows have a five-minute minimum interval.
+  # This is best-effort polling; use "python -m kalan run" on an always-on host
+  # for the one-minute continuous worker mode.
   schedule:
-    - cron: "*/30 * * * *"
+    - cron: "2-59/5 * * * *"
   workflow_dispatch:
 
 permissions:
@@ -73,6 +76,11 @@ jobs:
           cat > config.json <<'JSON'
           {
             "max_candidates": 400,
+            "incremental_candidates": 60,
+            "full_refresh_candidates": 400,
+            "full_refresh_hours": 6,
+            "source_parallel": 13,
+            "source_timeout": 25,
             "batch_size": 20,
             "parallel": 10,
             "probe_count": 3,
@@ -117,6 +125,7 @@ jobs:
           assert signing.verify(signing.public_b64(priv), body, sig), "Invalid signature"
           print("Verified servers:", len(doc["servers"]))
           print("Sequence:", doc["seq"])
+          print("Valid until:", doc["valid_until"])
           PY
 
       - name: Configure Pages
