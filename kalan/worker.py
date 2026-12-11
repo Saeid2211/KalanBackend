@@ -1,43 +1,107 @@
+import copy
+import queue
 import random
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 
-from . import collector, publish, signing
+from . import collector, publish
 from .checker import Checker
-from .db import DB
+
+def _build_checker_lanes(checker, cfg, batch_size):
+    """Clone the checker into bounded lanes with non-overlapping local ports.
+
+    Each lane runs at most one sing-box process at a time. Different lanes use
+    disjoint inbound port ranges, so source batches can be checked concurrently.
+    """
+    lane_count = max(1, min(int(cfg.get("parallel_batches", 2)), 4))
+    base_port = int(cfg.get("base_port", 21000))
+    # Each batch contains at most batch_size candidates, so this stride prevents
+    # any inbound range from overlapping the next lane's range.
+    stride = max(int(cfg.get("batch_port_stride", batch_size + 8)), batch_size)
+    highest_port = base_port + (lane_count - 1) * stride + batch_size - 1
+    if base_port < 1 or highest_port > 65535:
+        raise ValueError(
+            "checker port ranges are invalid: base=%d lanes=%d stride=%d batch=%d"
+            % (base_port, lane_count, stride, batch_size)
+        )
+
+    lanes = []
+    for index in range(lane_count):
+        lane_checker = copy.copy(checker)
+        lane_checker.cfg = dict(cfg)
+        lane_checker.cfg["base_port"] = base_port + index * stride
+        lanes.append(lane_checker)
+    return lanes
+
+
+def _reserve_source_candidates(rows, changed, tested_ids, state, state_lock,
+                               candidate_limit, source_quota):
+    """Atomically filter and reserve IDs from a completed source."""
+    with state_lock:
+        eligible = [
+            row for row in rows
+            if row["id"] not in tested_ids and (row["checks"] == 0 or changed)
+        ]
+        eligible.sort(key=lambda row: (
+            row["checks"] != 0,
+            row["score"] <= 0,
+            row["last_check"] or 0,
+        ))
+        available = max(0, candidate_limit - state["tested_count"])
+        take = min(source_quota, available, len(eligible))
+        selected = eligible[:take]
+        for row in selected:
+            tested_ids.add(row["id"])
+        state["tested_count"] += take
+        return selected
 
 
 def run_cycle(cfg, db, checker, priv, status, log=print):
-    parsed = collector.fetch_all(cfg, log)
-    log("collected %d unique links" % len(parsed))
-    if not parsed and db.stats()["total"] == 0:
-        log("nothing collected and nothing known; keeping the last published pool")
-        return
+    urls = list(dict.fromkeys(list(cfg["repos"]) + list(cfg.get("extra_sources", []))))
+    source_count = len(urls)
 
-    db.upsert_seen(parsed)
-    candidates = db.pick_candidates(cfg["max_candidates"])
-    random.shuffle(candidates)
-    candidates.sort(key=lambda candidate: (candidate["checks"] != 0, candidate["score"] <= 0))
-    batch_size = cfg["batch_size"]
+    now = time.time()
+    full_refresh_seconds = max(1, int(cfg.get("full_refresh_hours", 6))) * 3600
+    last_full_refresh = float(db.get_meta("last_full_refresh_at", 0) or 0)
+    full_refresh_due = now - last_full_refresh >= full_refresh_seconds
+    if full_refresh_due:
+        candidate_limit = int(cfg.get("full_refresh_candidates", cfg.get("max_candidates", 400)))
+        log("six-hour full refresh is due; candidates=%d" % candidate_limit)
+    else:
+        candidate_limit = int(cfg.get("incremental_candidates", 60))
 
+    batch_size = max(1, int(cfg["batch_size"]))
+    source_quota = max(1, min(int(cfg.get("source_candidate_quota", 4)), batch_size))
     publish_lock = threading.RLock()
+    state_lock = threading.RLock()
+    state = {"failed_batches": 0, "tested_count": 0}
+    tested_ids = set()
+    # Bounded checker lanes run independent sing-box processes concurrently.
+    # Each lane owns a disjoint local inbound port range.
+    lane_checkers = _build_checker_lanes(checker, cfg, batch_size)
+    available_lanes = queue.Queue()
+    for lane_checker in lane_checkers:
+        available_lanes.put(lane_checker)
+    test_executor = ThreadPoolExecutor(max_workers=len(lane_checkers))
+    pending_futures = []
     last_fingerprint = {"value": None}
 
     def pool_fingerprint(pool):
         return tuple(
             (row["id"], row["score"], row["ping"], row["jitter"], row["loss"],
              row["speed"], row["upload"], row.get("exit_ip"), row.get("exit_country"),
-             row["last_check"])
+             row["last_check"], row.get("provisional", 0))
             for row in pool
         )
 
-    def publish_if_changed():
+    def publish_if_changed(force=False):
         pool = db.top_pool(cfg)
         if not pool:
-            # Never replace the last valid pool with an empty/failed scan.
+            # Never replace the last valid signed snapshot with an empty pool.
             return None
         fingerprint = pool_fingerprint(pool)
-        if fingerprint == last_fingerprint["value"]:
+        if not force and fingerprint == last_fingerprint["value"]:
             return None
         document = publish.build_doc(cfg, db, pool)
         publish.write(cfg, document, priv)
@@ -45,10 +109,11 @@ def run_cycle(cfg, db, checker, priv, status, log=print):
         status["seq"] = document["seq"]
         status["last_cycle"] = time.strftime("%Y-%m-%d %H:%M:%S")
         status["pool_size"] = len(pool)
+        status["valid_until"] = document["valid_until"]
         return document
 
     def on_progress(item, metrics, score):
-        # Called from each checker thread as soon as this server is genuinely usable.
+        # Invoked per server immediately after real proxy and destination checks.
         if score <= 0:
             return
         with publish_lock:
@@ -60,34 +125,127 @@ def run_cycle(cfg, db, checker, priv, status, log=print):
                 int(metrics.get("median_ms") or 0),
                 len(document["servers"]), document["seq"]))
 
-    for start in range(0, len(candidates), batch_size):
-        batch = candidates[start:start + batch_size]
+    def run_batch(batch, label, lane_checker):
+        if not batch:
+            return
         try:
-            results = checker.run_batch(batch, on_progress=on_progress)
-        except Exception as exc:
-            log("batch failed: %s" % exc)
-            continue
+            results = lane_checker.run_batch(batch, on_progress=on_progress)
+        except Exception as error:
+            # A batch may have published early provisional rows before sing-box
+            # exits. Remove only those unverified rows; established servers are
+            # protected by discard_provisional's provisional=1 predicate.
+            with publish_lock:
+                for item in batch:
+                    db.discard_provisional(item["id"])
+                publish_if_changed()
+            with state_lock:
+                state["failed_batches"] += 1
+            log("batch failed (%s): %s" % (label, error))
+            return
 
-        # Final speed/upload/identity measurements replace the provisional metrics once.
+        # Replace provisional measurements with final speed/upload/identity metrics.
         with publish_lock:
             for item in batch:
                 metrics, score = results.get(item["id"], (None, 0.0))
                 db.record(item["id"], metrics, score)
             publish_if_changed()
-        log("checked %d/%d" % (min(start + batch_size, len(candidates)), len(candidates)))
+        log("checked %d candidates (%s)" % (len(batch), label))
+
+    def execute_batch(batch, label):
+        lane_checker = available_lanes.get()
+        try:
+            run_batch(batch, label, lane_checker)
+        finally:
+            available_lanes.put(lane_checker)
+
+    def schedule_batch(batch, label):
+        if batch:
+            pending_futures.append(test_executor.submit(execute_batch, batch, label))
+
+    def on_source(url, source_items, changed):
+        # Persist this source immediately; fetch_all is still downloading other sources.
+        if not source_items:
+            return
+        db.upsert_seen(source_items)
+        rows = db.candidates_for_ids([item["id"] for item in source_items])
+        # The collector currently invokes callbacks on its coordinating thread.
+        # Keep reservation atomic as a defensive guarantee if that ever changes.
+        selected = _reserve_source_candidates(
+            rows, changed, tested_ids, state, state_lock,
+            candidate_limit, source_quota,
+        )
+        if selected:
+            log("SOURCE_READY %s changed=%s candidates=%d" % (url, changed, len(selected)))
+            # One Checker batch at a time avoids collisions on its local inbound ports.
+            schedule_batch(selected, "source " + url)
+
+    parsed = collector.fetch_all(cfg, log, on_source=on_source)
+    log("collected %d unique links from %d sources" % (len(parsed), source_count))
+    if not parsed and db.stats()["total"] == 0:
+        log("nothing collected and nothing known; no pool exists yet")
+        return
+
+    # Use the remaining cycle budget for the existing pool and older candidates.
+    with state_lock:
+        remaining = max(0, candidate_limit - state["tested_count"])
+        already_tested = set(tested_ids)
+    if remaining:
+        rows = db.pick_candidates(candidate_limit + len(already_tested))
+        candidates = [row for row in rows if row["id"] not in already_tested][:remaining]
+        random.shuffle(candidates)
+        candidates.sort(key=lambda candidate: (
+            candidate["checks"] != 0,
+            candidate["score"] <= 0,
+            candidate["last_check"] or 0,
+        ))
+        for start in range(0, len(candidates), batch_size):
+            batch = candidates[start:start + batch_size]
+            with state_lock:
+                for item in batch:
+                    tested_ids.add(item["id"])
+                state["tested_count"] += len(batch)
+            schedule_batch(batch, "incremental scan")
+
+    # Finish all queued checks before expiry/lease renewal. Source fetches and
+    # source callbacks were not blocked by these queued checks.
+    for future in pending_futures:
+        try:
+            future.result()
+        except Exception as error:
+            with state_lock:
+                state["failed_batches"] += 1
+            log("queued checker task failed: %s" % error)
+    test_executor.shutdown(wait=True)
+
+    failed_batches = state["failed_batches"]
+    if full_refresh_due and failed_batches == 0:
+        db.set_meta("last_full_refresh_at", int(time.time()))
+        log("six-hour full refresh completed")
+    elif full_refresh_due:
+        log("six-hour full refresh not marked complete because %d batch(es) failed" % failed_batches)
 
     removed = db.expire(cfg)
+    # Renew the signed lease even if membership did not change.
     with publish_lock:
-        publish_if_changed()
+        published = publish_if_changed(force=True)
+    if published is not None:
+        log("POOL_RENEWED seq=%s valid_until=%s" % (
+            published["seq"], published["valid_until"]))
+
     pool = db.top_pool(cfg)
     status["pool_size"] = len(pool)
-    log("cycle done: pool=%d removed=%d stats=%s" % (len(pool), removed, db.stats()))
+    log("cycle done: tested=%d pool=%d removed=%d stats=%s" % (
+        state["tested_count"], len(pool), removed, db.stats()))
+
 
 def loop(cfg, db, priv, status, stop, log=print):
     checker = Checker(cfg, log)
     while not stop.is_set():
+        started = time.monotonic()
         try:
             run_cycle(cfg, db, checker, priv, status, log)
-        except Exception as e:
-            log("cycle error: %s" % e)
-        stop.wait(cfg["interval_minutes"] * 60)
+        except Exception as error:
+            log("cycle error: %s" % error)
+        interval = max(1, int(cfg.get("interval_minutes", 1))) * 60
+        elapsed = time.monotonic() - started
+        stop.wait(max(0.0, interval - elapsed))

@@ -10,9 +10,20 @@ DEFAULTS = {
     "curl": "curl",
     "admin_token": "",
     "api_keys": [],
-    "interval_minutes": 20,
-    "batch_size": 40,
-    "parallel": 12,
+    # Persistent "python -m kalan run" deployments poll once per minute.
+    # GitHub Actions uses its own five-minute minimum schedule.
+    "interval_minutes": 1,
+    "batch_size": 20,
+    "parallel": 10,
+    # Two isolated sing-box batch lanes; each lane has its own local port range.
+    "parallel_batches": 2,
+    "batch_port_stride": 32,
+    "source_parallel": 13,
+    "source_candidate_quota": 4,
+    "source_timeout": 25,
+    "incremental_candidates": 60,
+    "full_refresh_candidates": 400,
+    "full_refresh_hours": 6,
     "base_port": 21000,
     "pool_size": 6,
     "max_candidates": 400,
@@ -29,13 +40,14 @@ DEFAULTS = {
     "probe_timeout": 8,
     "expire_fail_streak": 6,
     "expire_unseen_days": 3,
+    # Every successful scan renews the signed snapshot before this lease expires.
     "pool_valid_hours": 6,
     "rate_limit_per_min": 30,
     "repos": [
         "https://raw.githubusercontent.com/barry-far/V2ray-Config/refs/heads/main/All_Configs_Sub.txt",
         "https://raw.githubusercontent.com/barry-far/V2ray-Configs/main/Sub1.txt",
         "https://github.com/Epodonios/v2ray-configs/raw/main/All_Configs_Sub.txt",
-        "https://github.com/Delta-Kronecker/V2ray-Config/raw/refs/heads/main/config/all_configs.txt",
+        "https://raw.githubusercontent.com/Delta-Kronecker/V2ray-Config/refs/heads/main/config/all_configs.txt",
         "https://raw.githubusercontent.com/Mahdi0024/ProxyCollector/master/sub/proxies.txt",
         "https://raw.githubusercontent.com/yebekhe/TelegramV2rayCollector/main/sub/normal/reality",
         "https://raw.githubusercontent.com/yebekhe/V2Hub/main/merged_base64",
@@ -58,6 +70,15 @@ def load(path=None):
     env = os.environ.get("KALAN_ADMIN_TOKEN")
     if env:
         cfg["admin_token"] = env
+    # Hosting platforms normally inject PORT; allow the persistent worker to bind
+    # to the platform's interface without requiring a hand-edited config file.
+    if os.environ.get("KALAN_LISTEN"):
+        cfg["listen"] = os.environ["KALAN_LISTEN"]
+    if os.environ.get("PORT"):
+        try:
+            cfg["port"] = int(os.environ["PORT"])
+        except ValueError:
+            raise ValueError("PORT must be an integer")
     for k in ("data_dir", "public_dir"):
         os.makedirs(cfg[k], exist_ok=True)
     return cfg
