@@ -53,6 +53,25 @@ class DB:
                       "CASE WHEN checks=0 THEN 0 WHEN score>0 THEN 1 ELSE 2 END, last_check ASC LIMIT ?", (limit,))
         return [dict(r) for r in rows]
 
+    def record_progress(self, sid, m, score):
+        """Persist a verified early result without counting the test twice.
+
+        The final record() call after the batch completes increments checks/history.
+        Until then this row is already eligible for top_pool when it meets policy.
+        """
+        now = time.time()
+        with self.lock:
+            self.c.execute(
+                "UPDATE servers SET last_check=?, last_ok=?, fail_streak=0, score=?, ping=?, "
+                "jitter=?, loss=?, speed=COALESCE(?,speed), upload=COALESCE(?,upload), "
+                "dest_ok=1, exit_ip=COALESCE(?,exit_ip), exit_country=COALESCE(?,exit_country) "
+                "WHERE id=?",
+                (now, now, score, int(m.get("median_ms") or 0),
+                 int(m.get("jitter_ms") or 0), m.get("loss"), m.get("speed_mbps"),
+                 m.get("upload_mbps"), m.get("exit_ip"), m.get("exit_country"), sid),
+            )
+            self.c.commit()
+
     def record(self, sid, m, score):
         now = time.time()
         ok = 1 if (m and score > 0) else 0
@@ -104,6 +123,20 @@ class DB:
             self.c.execute("INSERT INTO meta(k,v) VALUES('seq',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", (str(n),))
             self.c.commit()
             return n
+
+    def next_pool_seq(self):
+        """Return a strictly increasing publication sequence, even within one second."""
+        with self.lock:
+            row = self.c.execute("SELECT v FROM meta WHERE k='pool_seq'").fetchone()
+            previous = int(row["v"]) if row else 0
+            value = max(previous + 1, time.time_ns() // 1_000_000)
+            self.c.execute(
+                "INSERT INTO meta(k,v) VALUES('pool_seq',?) "
+                "ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+                (str(value),),
+            )
+            self.c.commit()
+            return value
 
     def set_meta(self, k, v):
         self.q("INSERT INTO meta(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", (k, json.dumps(v)))

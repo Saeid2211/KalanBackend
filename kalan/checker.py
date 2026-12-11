@@ -102,7 +102,12 @@ class Checker:
                "route": {"rules": rules, "final": "direct", "default_domain_resolver": "local"}}
         return cfg, kept
 
-    def _measure(self, port, upload_file):
+    def _measure(self, port, upload_file, on_ready=None):
+        """Measure a proxy and emit it as soon as reachability + destination tests pass.
+
+        Speed and upload probes intentionally happen AFTER on_ready: they enrich the
+        metrics but do not delay the first publication of an already-working proxy.
+        """
         c = self.cfg
         times, ok_n = [], 0
         for _ in range(c["probe_count"]):
@@ -110,13 +115,32 @@ class Checker:
             if ok:
                 ok_n += 1
                 times.append(t * 1000.0)
+
         ratio = ok_n / float(c["probe_count"])
-        m = {"ok_ratio": ratio, "loss": round(1 - ratio, 3), "median_ms": statistics.median(times) if times else None,
-             "jitter_ms": statistics.pstdev(times) if len(times) > 1 else 0.0,
-             "speed_mbps": None, "upload_mbps": None, "dest_ok": False,
-             "exit_ip": None, "exit_country": None}
+        m = {
+            "ok_ratio": ratio,
+            "loss": round(1 - ratio, 3),
+            "median_ms": statistics.median(times) if times else None,
+            "jitter_ms": statistics.pstdev(times) if len(times) > 1 else 0.0,
+            "speed_mbps": None,
+            "upload_mbps": None,
+            "dest_ok": False,
+            "exit_ip": None,
+            "exit_country": None,
+        }
+
         if ratio >= 0.6:
-            m["dest_ok"] = all(self._curl(port, u, c["probe_timeout"])[0] for u in c["targets"][1:])
+            m["dest_ok"] = all(
+                self._curl(port, url, c["probe_timeout"])[0]
+                for url in c["targets"][1:]
+            )
+            if m["dest_ok"] and on_ready is not None:
+                # This callback is deliberately before identity/speed/upload probes.
+                try:
+                    on_ready(dict(m))
+                except Exception as exc:
+                    self.log("early-result callback failed: %s" % exc)
+
             if m["dest_ok"]:
                 identity_url = c.get("identity_url")
                 if not identity_url and len(c.get("targets", [])) > 1:
@@ -147,8 +171,13 @@ class Checker:
         raise RuntimeError("sing-box did not open its ports")
 
     # ---- public ------------------------------------------------------------------------------
-    def run_batch(self, items):
-        """items: list of server dicts (with 'link','id','proto'). Returns {id: (metrics, score)}; untestable ones are absent."""
+    def run_batch(self, items, on_progress=None):
+        """Test a batch concurrently.
+
+        on_progress(item, metrics, score) fires independently for each proxy as soon
+        as its real-proxy reachability and destination checks have passed. The batch
+        continues running all remaining probes and returns final metrics as before.
+        """
         bad = set()
         with tempfile.TemporaryDirectory() as td:
             path = os.path.join(td, "c.json")
@@ -156,29 +185,46 @@ class Checker:
                 cfg, kept = self._build([i for i in items if i["id"] not in bad])
                 if not kept:
                     return {}
-                with open(path, "w") as f:
+                with open(path, "w", encoding="utf-8") as f:
                     json.dump(cfg, f)
                 ok, msg = self._check_config(path)
                 if ok:
                     break
-                m = re.search(r"outbounds?\[(?:o)?(\d+)\]", msg)
-                if not m or int(m.group(1)) >= len(kept):
+                match = re.search(r"outbounds?\[(?:o)?(\d+)\]", msg)
+                if not match or int(match.group(1)) >= len(kept):
                     raise RuntimeError("sing-box rejected config: " + msg[:300])
-                bad.add(kept[int(m.group(1))][0]["id"])
+                bad.add(kept[int(match.group(1))][0]["id"])
             else:
                 raise RuntimeError("too many invalid servers in batch")
+
             upload_file = os.path.join(td, "up.bin")
             with open(upload_file, "wb") as f:
                 f.write(b"\0" * 1_500_000)
+
             proc = self._start(path)
             try:
-                self._wait_ports(proc, [p for _, p in kept])
-                with ThreadPoolExecutor(max_workers=self.cfg["parallel"]) as ex:
-                    futs = {it["id"]: (it, ex.submit(self._measure, port, upload_file)) for it, port in kept}
+                self._wait_ports(proc, [port for _, port in kept])
+
+                def test_one(item, port):
+                    def ready(metrics):
+                        score = scoring.score(metrics, item["proto"], item["link"])
+                        if on_progress is not None and score > 0:
+                            try:
+                                on_progress(item, dict(metrics), score)
+                            except Exception as exc:
+                                self.log("progress callback failed for %s: %s" % (item["id"], exc))
+
+                    metrics = self._measure(port, upload_file, on_ready=ready)
+                    return metrics, scoring.score(metrics, item["proto"], item["link"])
+
+                with ThreadPoolExecutor(max_workers=self.cfg["parallel"]) as executor:
+                    futures = {
+                        item["id"]: (item, executor.submit(test_one, item, port))
+                        for item, port in kept
+                    }
                     out = {}
-                    for sid, (it, fut) in futs.items():
-                        m = fut.result()
-                        out[sid] = (m, scoring.score(m, it["proto"], it["link"]))
+                    for server_id, (_item, future) in futures.items():
+                        out[server_id] = future.result()
                 return out
             finally:
                 proc.terminate()
