@@ -2,7 +2,7 @@ import os
 import tempfile
 import unittest
 from unittest.mock import patch
-from kalan import config, links, scoring
+from kalan import config, links, publish, scoring
 from kalan.checker import Checker
 from kalan.db import DB
 
@@ -102,6 +102,38 @@ class ValidatorV2GateTests(unittest.TestCase):
             self.assertEqual(row["exit_ip"], "1.1.1.1")
             self.assertEqual(row["exit_country"], "US")
 
+
+    def test_published_checked_time_is_last_success_not_last_attempt(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cfg = config.load(None)
+            cfg["data_dir"] = directory
+            db = DB(os.path.join(directory, "checked-time.db"))
+            server = links.parse(
+                "vless://11111111-2222-3333-4444-555555555555@checked.example:443?security=tls#checked"
+            )
+            db.upsert_seen([server])
+            good = {
+                "gate1_ok": True, "protocol_ok": True, "dest_ok": True,
+                "egress_ok": True, "stability_ok": True, "throughput_ok": True,
+                "qualified": True, "ok_ratio": 1.0, "median_ms": 100,
+                "jitter_ms": 5, "stability_ratio": 1.0,
+                "speed_mbps": 8.0, "upload_mbps": 1.0,
+                "failure_stage": "qualified", "validation_version": 2,
+            }
+            db.record(server["id"], good, 85.0)
+            successful = db.q(
+                "SELECT last_ok FROM servers WHERE id=?", (server["id"],)
+            )[0]["last_ok"]
+
+            # A failed recheck updates last_check but must not make an old
+            # last-known-good result look newly validated in the signed pool.
+            import time
+            time.sleep(1.05)
+            db.record(server["id"], None, 0.0)
+            row = db.top_pool(cfg)[0]
+            document = publish.build_doc(cfg, db, [row])
+            self.assertEqual(document["servers"][0]["checked"], int(successful))
+            self.assertGreater(int(row["last_check"]), document["servers"][0]["checked"])
 
     def test_tcp_preflight_requires_three_successful_connections(self):
         checker = Checker(config.load(None))

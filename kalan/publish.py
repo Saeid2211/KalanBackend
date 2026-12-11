@@ -19,7 +19,7 @@ def build_doc(cfg, db, pool):
             "exit_ip": s.get("exit_ip"), "exit_country": s.get("exit_country"),
             "ping": s["ping"], "jitter": s["jitter"], "loss": s["loss"],
             "speed": s["speed"], "upload": s["upload"], "score": s["score"],
-            "checked": int(s["last_check"]),
+            "checked": int(s.get("last_ok") or 0),
         } for s in pool],
     }
 
