@@ -84,7 +84,15 @@ jobs:
             "batch_size": 20,
             "parallel": 10,
             "probe_count": 3,
-            "speed_url": "https://speed.cloudflare.com/__down?bytes=1000000",
+            "speed_url": "https://speed.cloudflare.com/__down?bytes=5000000",
+            "upload_bytes": 262144,
+            "stability_seconds": 30,
+            "stability_interval_seconds": 3,
+            "stability_min_ratio": 1.0,
+            "min_download_mbps": 1.0,
+            "min_upload_mbps": 0.1,
+            "speed_timeout": 45,
+            "upload_timeout": 20,
             "pool_valid_hours": 6,
             "pool_size": 6
           }
@@ -120,10 +128,12 @@ jobs:
           priv = signing.load_private("data/keys/private.pem")
           doc = json.loads(body)
           assert doc.get("seq", 0) > 0, "Invalid sequence"
-          assert doc.get("valid_until", 0) > int(time.time()), "Expired pool"
-          assert doc.get("servers"), "No healthy servers"
+          assert doc.get("valid_until", 0) >= doc.get("generated", 0), "Invalid lease interval"
+          assert doc.get("servers"), "No preserved signed snapshot exists"
           assert signing.verify(signing.public_b64(priv), body, sig), "Invalid signature"
-          print("Verified servers:", len(doc["servers"]))
+          if doc["valid_until"] <= int(time.time()):
+              print("WARNING: preserving the previous signed snapshot as STALE; no replacement has passed all five gates yet")
+          print("Verified signed servers:", len(doc["servers"]))
           print("Sequence:", doc["seq"])
           print("Valid until:", doc["valid_until"])
           PY

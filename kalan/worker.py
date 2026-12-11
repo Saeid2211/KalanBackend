@@ -113,7 +113,7 @@ def run_cycle(cfg, db, checker, priv, status, log=print):
         return document
 
     def on_progress(item, metrics, score):
-        # Invoked per server immediately after real proxy and destination checks.
+        # Invoked only after every hard gate, including egress, stability and throughput, passes.
         if score <= 0:
             return
         with publish_lock:

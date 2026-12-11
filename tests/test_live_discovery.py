@@ -33,25 +33,55 @@ class FakeResponse:
 
 
 class IncrementalCheckerTests(unittest.TestCase):
-    def test_ready_callback_happens_before_speed_probe(self):
+    def test_ready_callback_waits_until_all_five_gates_finish(self):
         cfg = config.load(None)
-        cfg["probe_count"] = 3
-        cfg["targets"] = ["probe", "destination"]
-        cfg["speed_url"] = "speed"
-        cfg["probe_timeout"] = 1
+        cfg.update({
+            "probe_count": 3,
+            "targets": ["probe", "destination", "destination-two"],
+            "required_target_successes": 2,
+            "speed_url": "speed",
+            "upload_url": "upload",
+            "probe_timeout": 1,
+            "stability_seconds": 0,
+            "stability_samples": 1,
+            "stability_interval_seconds": 0,
+            "download_bytes": 5_000_000,
+            "min_download_mbps": 0.0,
+            "min_upload_mbps": 0.0,
+        })
         checker = Checker(cfg)
         events = []
 
         def fake_curl(_port, url, _timeout, upload_file=None):
-            events.append("upload" if upload_file else url)
+            events.append("upload-old" if upload_file else url)
             return True, 0.1, 1_000_000.0
 
-        checker._curl = fake_curl
-        checker._egress_identity = lambda *_args: ("1.1.1.1", "US")
-        metrics = checker._measure(25000, None, on_ready=lambda value: events.append("READY"))
+        def fake_detailed(_port, url, _timeout, upload_file=None):
+            events.append("upload" if upload_file else "download")
+            size = os.path.getsize(upload_file) if upload_file else 5_000_000
+            return True, 0.1, 1_000_000.0, size
 
-        self.assertTrue(metrics["dest_ok"])
-        self.assertLess(events.index("READY"), events.index("speed"))
+        checker._curl = fake_curl
+        checker._curl_detailed = fake_detailed
+        checker._transport_preflight = lambda _item: (True, {"kind": "tcp", "successes": 3, "attempts": 3})
+        checker._egress_identity = lambda *_args: ("1.1.1.1", "US")
+        with tempfile.NamedTemporaryFile() as upload:
+            upload.write(b"x" * 262_144)
+            upload.flush()
+            metrics = checker._measure(
+                25000,
+                upload.name,
+                on_ready=lambda value: events.append("READY"),
+                item={"proto": "VLESS", "host": "example.com", "port": 443},
+                direct_identity=("8.8.8.8", "US"),
+            )
+
+        self.assertTrue(metrics["qualified"])
+        self.assertTrue(all(metrics[key] for key in (
+            "gate1_ok", "protocol_ok", "dest_ok", "egress_ok", "stability_ok", "throughput_ok"
+        )))
+        self.assertGreater(events.index("READY"), events.index("download"))
+        self.assertGreater(events.index("READY"), events.index("upload"))
 
     def test_progress_callback_does_not_count_test_twice(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -66,7 +96,7 @@ class IncrementalCheckerTests(unittest.TestCase):
             metrics = {
                 "ok_ratio": 1.0, "median_ms": 100, "jitter_ms": 5,
                 "loss": 0.0, "speed_mbps": None, "upload_mbps": None,
-                "dest_ok": True, "exit_ip": None, "exit_country": None,
+                "dest_ok": True, "gate1_ok": True, "protocol_ok": True, "egress_ok": True, "stability_ok": True, "throughput_ok": True, "qualified": True, "stability_ratio": 1.0, "exit_ip": None, "exit_country": None,
             }
             db.record_progress(server["id"], metrics, 80.0)
             row = db.q("SELECT checks,oks,score,dest_ok FROM servers WHERE id=?", (server["id"],))[0]
@@ -182,7 +212,7 @@ class IncrementalCheckerTests(unittest.TestCase):
             metrics = {
                 "ok_ratio": 1.0, "median_ms": 100, "jitter_ms": 5,
                 "loss": 0.0, "speed_mbps": 10.0, "upload_mbps": 2.0,
-                "dest_ok": True, "exit_ip": None, "exit_country": None,
+                "dest_ok": True, "gate1_ok": True, "protocol_ok": True, "egress_ok": True, "stability_ok": True, "throughput_ok": True, "qualified": True, "stability_ratio": 1.0, "exit_ip": None, "exit_country": None,
             }
             db.record(server["id"], metrics, 85.0)
             db.set_meta("last_full_refresh_at", int(time.time()))
@@ -218,17 +248,17 @@ class IncrementalCheckerTests(unittest.TestCase):
             server = links.parse(REALITY)
             db.upsert_seen([server])
             metrics = {
-                "ok_ratio": 0.6, "median_ms": 1400, "jitter_ms": 300,
-                "loss": 0.4, "speed_mbps": None, "upload_mbps": None,
-                "dest_ok": True, "exit_ip": None, "exit_country": None,
+                "ok_ratio": 1.0, "median_ms": 1400, "jitter_ms": 300,
+                "loss": 0.0, "speed_mbps": 1.0, "upload_mbps": 0.1,
+                "dest_ok": True, "gate1_ok": True, "protocol_ok": True, "egress_ok": True, "stability_ok": True, "throughput_ok": True, "qualified": True, "stability_ratio": 1.0, "exit_ip": None, "exit_country": None,
             }
             db.record_progress(server["id"], metrics, 36.0)
             row = db.q("SELECT provisional,checks,speed,upload FROM servers WHERE id=?", (server["id"],))[0]
             self.assertEqual(row["provisional"], 1)
             self.assertEqual(row["checks"], 0)
-            self.assertIsNone(row["speed"])
-            self.assertIsNone(row["upload"])
-            self.assertEqual(len(db.top_pool(cfg)), 1)
+            self.assertEqual(row["speed"], 1.0)
+            self.assertEqual(row["upload"], 0.1)
+            self.assertEqual(len(db.top_pool(cfg)), 0)
 
             db.record(server["id"], metrics, 49.0)
             row = db.q("SELECT provisional,checks FROM servers WHERE id=?", (server["id"],))[0]
@@ -284,7 +314,7 @@ class IncrementalCheckerTests(unittest.TestCase):
             good = {
                 "ok_ratio": 1.0, "median_ms": 110, "jitter_ms": 5,
                 "loss": 0.0, "speed_mbps": 12.0, "upload_mbps": 3.0,
-                "dest_ok": True, "exit_ip": "1.1.1.1", "exit_country": "US",
+                "dest_ok": True, "gate1_ok": True, "protocol_ok": True, "egress_ok": True, "stability_ok": True, "throughput_ok": True, "qualified": True, "stability_ratio": 1.0, "exit_ip": "1.1.1.1", "exit_country": "US",
             }
             db.record(established["id"], good, 88.0)
 
@@ -302,14 +332,13 @@ class IncrementalCheckerTests(unittest.TestCase):
             # A low-scoring provisional candidate is accepted, but ranks after
             # an established final server until its own full probe finishes.
             early = {
-                "ok_ratio": 0.6, "median_ms": 1400, "jitter_ms": 300,
-                "loss": 0.4, "speed_mbps": None, "upload_mbps": None,
-                "dest_ok": True, "exit_ip": None, "exit_country": None,
+                "ok_ratio": 1.0, "median_ms": 1400, "jitter_ms": 300,
+                "loss": 0.0, "speed_mbps": 1.0, "upload_mbps": 0.1,
+                "dest_ok": True, "gate1_ok": True, "protocol_ok": True, "egress_ok": True, "stability_ok": True, "throughput_ok": True, "qualified": True, "stability_ratio": 1.0, "exit_ip": None, "exit_country": None,
             }
             db.record_progress(candidate["id"], early, 36.0)
             pool = db.top_pool(cfg)
-            self.assertEqual(pool[0]["id"], established["id"])
-            self.assertEqual(pool[1]["id"], candidate["id"])
+            self.assertEqual([row["id"] for row in pool], [established["id"]])
 
             # Rechecking an established server must not turn it provisional or
             # erase its last complete throughput and egress measurements.
@@ -406,16 +435,17 @@ class IncrementalCheckerTests(unittest.TestCase):
             good = {
                 "ok_ratio": 1.0, "median_ms": 105, "jitter_ms": 4,
                 "loss": 0.0, "speed_mbps": 11.0, "upload_mbps": 2.5,
-                "dest_ok": True, "exit_ip": "1.1.1.1", "exit_country": "US",
+                "dest_ok": True, "gate1_ok": True, "protocol_ok": True, "egress_ok": True, "stability_ok": True, "throughput_ok": True, "qualified": True, "stability_ratio": 1.0, "exit_ip": "1.1.1.1", "exit_country": "US",
             }
             early = {
-                "ok_ratio": 0.8, "median_ms": 250, "jitter_ms": 20,
-                "loss": 0.2, "speed_mbps": None, "upload_mbps": None,
-                "dest_ok": True, "exit_ip": None, "exit_country": None,
+                "ok_ratio": 1.0, "median_ms": 250, "jitter_ms": 20,
+                "loss": 0.0, "speed_mbps": 1.0, "upload_mbps": 0.1,
+                "dest_ok": True, "gate1_ok": True, "protocol_ok": True, "egress_ok": True, "stability_ok": True, "throughput_ok": True, "qualified": True, "stability_ratio": 1.0, "exit_ip": None, "exit_country": None,
             }
             db.record(established["id"], good, 85.0)
             db.record_progress(established["id"], early, 45.0)
             db.record_progress(fresh["id"], early, 45.0)
+            db.q("UPDATE servers SET gate1_ok=0, qualified=0 WHERE id=?", (fresh["id"],))
 
             db.discard_provisional(fresh["id"])
 
