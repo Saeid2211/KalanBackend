@@ -62,9 +62,9 @@ class Links(unittest.TestCase):
 
 class Scoring(unittest.TestCase):
     def test_order(self):
-        good = dict(ok_ratio=1.0, median_ms=200, jitter_ms=20, speed_mbps=12, upload_mbps=4, dest_ok=True)
-        slow = dict(ok_ratio=1.0, median_ms=1200, jitter_ms=300, speed_mbps=0.5, upload_mbps=0.2, dest_ok=True)
-        lossy = dict(ok_ratio=0.4, median_ms=200, jitter_ms=20, speed_mbps=12, dest_ok=True)
+        good = dict(ok_ratio=1.0, median_ms=200, jitter_ms=20, speed_mbps=12, upload_mbps=4, gate1_ok=True, protocol_ok=True, dest_ok=True, egress_ok=True, stability_ok=True, throughput_ok=True, qualified=True, stability_ratio=1.0)
+        slow = dict(ok_ratio=1.0, median_ms=1200, jitter_ms=300, speed_mbps=0.5, upload_mbps=0.2, gate1_ok=True, protocol_ok=True, dest_ok=True, egress_ok=True, stability_ok=True, throughput_ok=True, qualified=True, stability_ratio=1.0)
+        lossy = dict(ok_ratio=0.4, median_ms=200, jitter_ms=20, speed_mbps=12, gate1_ok=True, protocol_ok=True, dest_ok=True, egress_ok=True, stability_ok=True, throughput_ok=True, qualified=True, stability_ratio=1.0)
         nodest = dict(good, dest_ok=False)
         self.assertGreater(scoring.score(good), scoring.score(slow))
         self.assertEqual(scoring.score(lossy), 0.0)
@@ -100,7 +100,7 @@ class Database(unittest.TestCase):
             ps = [links.parse(l) for l in (REALITY, VMESS, SS, TROJAN)]
             db.upsert_seen(ps)
             self.assertEqual(db.stats()["pending"], 4)
-            good = dict(ok_ratio=1, median_ms=200, jitter_ms=10, loss=0, speed_mbps=8, upload_mbps=2, dest_ok=True)
+            good = dict(ok_ratio=1, median_ms=200, jitter_ms=10, loss=0, speed_mbps=8, upload_mbps=2, gate1_ok=True, protocol_ok=True, dest_ok=True, egress_ok=True, stability_ok=True, throughput_ok=True, qualified=True, stability_ratio=1.0)
             db.record(ps[0]["id"], good, 90.0)
             for _ in range(cfg["expire_fail_streak"]):
                 db.record(ps[1]["id"], None, 0.0)
@@ -116,7 +116,7 @@ class Database(unittest.TestCase):
             db = DB(os.path.join(d, "t.db"))
             ps = [links.parse("trojan://p%d@same.example.com:%d?sni=a#n%d" % (i, 1000 + i, i)) for i in range(5)]
             db.upsert_seen(ps)
-            good = dict(ok_ratio=1, median_ms=100, jitter_ms=1, loss=0, speed_mbps=9, dest_ok=True)
+            good = dict(ok_ratio=1, median_ms=100, jitter_ms=1, loss=0, speed_mbps=9, upload_mbps=1, gate1_ok=True, protocol_ok=True, dest_ok=True, egress_ok=True, stability_ok=True, throughput_ok=True, qualified=True, stability_ratio=1.0)
             for p in ps:
                 db.record(p["id"], good, 80.0)
             self.assertEqual(len(db.top_pool(cfg)), cfg["per_host_limit"])
@@ -143,6 +143,20 @@ class FakeChecker(Checker):
 
     def _wait_ports(self, proc, ports, timeout=15):
         pass
+
+    def _transport_preflight(self, item):
+        return True, {"kind": "tcp-test-double", "successes": 3, "attempts": 3}
+
+    def _direct_egress_identity(self, url, timeout):
+        return "9.9.9.9", "US"
+
+    def _egress_identity(self, port, url, timeout):
+        return "1.1.1.1", "US"
+
+    def _curl_detailed(self, port, url, timeout, upload_file=None):
+        ok = (port % 2 == 0)
+        size = os.path.getsize(upload_file) if upload_file and ok else (5_000_000 if ok else 0)
+        return ok, 0.3, 1_000_000.0 if ok else 0.0, size
 
     def _curl(self, port, url, timeout, upload_file=None):
         return (port % 2 == 0), 0.3, 1_000_000.0
@@ -193,6 +207,9 @@ class CheckerTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             cfg = mkcfg(d)
             cfg["base_port"] = 22000
+            cfg["stability_seconds"] = 0
+            cfg["stability_samples"] = 1
+            cfg["stability_interval_seconds"] = 0
             poison = links.parse("trojan://pw@poison.example.com:443?sni=x#poison")
             items = [links.parse(l) for l in (REALITY, VMESS, SS, TROJAN)] + [poison]
             res = FakeChecker(cfg).run_batch(items)
@@ -212,7 +229,7 @@ class Api(unittest.TestCase):
             p = links.parse(REALITY)
             db.upsert_seen([p])
             db.record(p["id"], dict(ok_ratio=1, median_ms=150, jitter_ms=5, loss=0,
-                                      speed_mbps=9, upload_mbps=2, dest_ok=True,
+                                      speed_mbps=9, upload_mbps=2, gate1_ok=True, protocol_ok=True, dest_ok=True, egress_ok=True, stability_ok=True, throughput_ok=True, qualified=True, stability_ratio=1.0,
                                       exit_ip="1.1.1.1", exit_country="US"), 91.0)
             _, pub = signing.generate(os.path.join(d, "k"))
             priv = signing.load_private(os.path.join(d, "k", "private.pem"))
