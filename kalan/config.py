@@ -55,6 +55,7 @@ DEFAULTS = {
     "expire_unseen_days": 3,
     # Every successful scan renews the signed snapshot before this lease expires.
     "pool_valid_hours": 6,
+    "pool_max_age_hours": 2.0,
     "rate_limit_per_min": 30,
     "repos": [
         "https://raw.githubusercontent.com/barry-far/V2ray-Config/refs/heads/main/All_Configs_Sub.txt",

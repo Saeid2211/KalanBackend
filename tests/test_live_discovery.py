@@ -95,7 +95,7 @@ class IncrementalCheckerTests(unittest.TestCase):
             db.upsert_seen([server])
             metrics = {
                 "ok_ratio": 1.0, "median_ms": 100, "jitter_ms": 5,
-                "loss": 0.0, "speed_mbps": None, "upload_mbps": None,
+                "loss": 0.0, "speed_mbps": 10.0, "upload_mbps": 2.0,
                 "dest_ok": True, "gate1_ok": True, "protocol_ok": True, "egress_ok": True, "stability_ok": True, "throughput_ok": True, "qualified": True, "stability_ratio": 1.0, "exit_ip": None, "exit_country": None,
             }
             db.record_progress(server["id"], metrics, 80.0)

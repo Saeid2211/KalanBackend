@@ -215,7 +215,12 @@ class DB:
         return removed
 
     def top_pool(self, cfg):
-        """Five-gate admission, with a modest reputation adjustment after repeated time-separated checks."""
+
+        # A freshly generated snapshot must not make old server measurements look live.
+        max_age_hours = max(0.25, float(cfg.get("pool_max_age_hours", 2.0)))
+        fresh_cutoff = time.time() - max_age_hours * 3600
+        min_download = max(0.0, float(cfg.get("min_download_mbps", 5.0)))
+        min_upload = max(0.0, float(cfg.get("min_upload_mbps", 0.5)))
         cutoff = time.time() - 7 * 86400
         rows = self.q(
             "SELECT ranked.* FROM ("
@@ -224,12 +229,13 @@ class DB:
             " (SELECT AVG(h.passed) FROM validation_history h WHERE h.server_id=s.id AND h.ts>=?) AS recent_reliability, "
             " (SELECT COUNT(DISTINCT CAST(h.ts/21600 AS INTEGER)) FROM validation_history h "
             "  WHERE h.server_id=s.id AND h.ts>=?) AS recent_time_windows "
-            " FROM servers s WHERE s.qualified=1 AND s.dest_ok=1 AND s.score>=?"
+            " FROM servers s WHERE s.qualified=1 AND s.dest_ok=1 AND s.score>=? "
+            " AND s.last_ok>=? AND s.speed>=? AND s.upload>=?"
             ") AS ranked "
             "ORDER BY CASE WHEN recent_attempts>=3 AND recent_time_windows>=2 "
             " THEN score*(0.50+0.50*COALESCE(recent_reliability,1.0)) ELSE score END DESC, "
             "last_ok DESC, ping ASC",
-            (cutoff, cutoff, cutoff, cfg["min_score"]),
+            (cutoff, cutoff, cutoff, cfg["min_score"], fresh_cutoff, min_download, min_upload),
         )
         out, per_host = [], {}
         for row in rows:
@@ -241,7 +247,6 @@ class DB:
             if len(out) >= cfg["pool_size"]:
                 break
         return out
-
     def next_seq(self):
         with self.lock:
             r = self.c.execute("SELECT v FROM meta WHERE k='seq'").fetchone()
