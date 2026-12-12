@@ -89,12 +89,12 @@ jobs:
             "stability_seconds": 30,
             "stability_interval_seconds": 3,
             "stability_min_ratio": 1.0,
-            "min_download_mbps": 1.0,
-            "min_upload_mbps": 0.1,
+            "min_download_mbps": 5.0,
+            "min_upload_mbps": 0.5,
             "speed_timeout": 45,
             "upload_timeout": 20,
             "pool_valid_hours": 6,
-            "pool_size": 6
+            "pool_size": 24
           }
           JSON
 

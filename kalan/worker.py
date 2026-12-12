@@ -1,4 +1,5 @@
 import copy
+import os
 import queue
 import random
 import threading
@@ -58,16 +59,27 @@ def _reserve_source_candidates(rows, changed, tested_ids, state, state_lock,
 
 
 def run_cycle(cfg, db, checker, priv, status, log=print):
+    # KALAN_MANUAL_FULL_RESCAN_V3
     urls = list(dict.fromkeys(list(cfg["repos"]) + list(cfg.get("extra_sources", []))))
     source_count = len(urls)
 
     now = time.time()
     full_refresh_seconds = max(1, int(cfg.get("full_refresh_hours", 6))) * 3600
     last_full_refresh = float(db.get_meta("last_full_refresh_at", 0) or 0)
-    full_refresh_due = now - last_full_refresh >= full_refresh_seconds
+    # A manual GitHub Actions Run workflow is an explicit operator request to
+    # rescan source repositories and retest a full candidate batch immediately.
+    # Scheduled five-minute runs remain incremental unless the six-hour timer is due.
+    force_full_refresh = (
+        bool(cfg.get("force_full_refresh", False))
+        or os.environ.get("GITHUB_EVENT_NAME", "").lower() == "workflow_dispatch"
+        or os.environ.get("KALAN_FORCE_FULL_REFRESH", "").lower() in {"1", "true", "yes"}
+    )
+    full_refresh_due = force_full_refresh or now - last_full_refresh >= full_refresh_seconds
+    if force_full_refresh:
+        log("manual refresh requested; forcing full source scan and candidate validation")
     if full_refresh_due:
         candidate_limit = int(cfg.get("full_refresh_candidates", cfg.get("max_candidates", 400)))
-        log("six-hour full refresh is due; candidates=%d" % candidate_limit)
+        log("full refresh is due; candidates=%d" % candidate_limit)
     else:
         candidate_limit = int(cfg.get("incremental_candidates", 60))
 
