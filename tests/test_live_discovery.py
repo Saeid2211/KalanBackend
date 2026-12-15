@@ -215,6 +215,10 @@ class IncrementalCheckerTests(unittest.TestCase):
                 "dest_ok": True, "gate1_ok": True, "protocol_ok": True, "egress_ok": True, "stability_ok": True, "throughput_ok": True, "qualified": True, "stability_ratio": 1.0, "exit_ip": None, "exit_country": None,
             }
             db.record(server["id"], metrics, 85.0)
+            db.set_meta(
+                "source_fingerprint",
+                worker.source_fingerprint(cfg["repos"] + cfg.get("extra_sources", [])),
+            )
             db.set_meta("last_full_refresh_at", int(time.time()))
             _path, public_key = signing.generate(os.path.join(cfg["data_dir"], "keys"))
             private_key = signing.load_private(os.path.join(cfg["data_dir"], "keys", "private.pem"))
@@ -234,9 +238,61 @@ class IncrementalCheckerTests(unittest.TestCase):
     def test_full_refresh_defaults_are_six_hours_and_incremental(self):
         cfg = config.load(None)
         self.assertEqual(cfg["full_refresh_hours"], 6)
-        self.assertEqual(cfg["incremental_candidates"], 60)
-        self.assertEqual(cfg["source_parallel"], 13)
+        self.assertEqual(cfg["incremental_candidates"], 105)
+        self.assertEqual(cfg["full_refresh_candidates"], 1000)
+        self.assertEqual(cfg["source_parallel"], 3)
+        self.assertEqual(cfg["parallel_batches"], 7)
+        self.assertEqual(cfg["parallel"], 5)
         self.assertEqual(cfg["pool_valid_hours"], 6)
+        self.assertEqual(cfg["repos"], [
+            "https://radarhub.top/v2ray.txt",
+            "https://raw.githubusercontent.com/morpheusadam/v2ray-config/main/subs/bundles/best.txt",
+            "https://raw.githubusercontent.com/0xRadikal/Free-v2ray-Configs/main/verified/configs.txt",
+        ])
+        self.assertEqual(cfg["extra_sources"], [])
+
+    def test_legacy_config_sources_are_replaced_unless_custom_sources_are_enabled(self):
+        expected = config.load(None)["repos"]
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "config.json")
+            with open(path, "w", encoding="utf-8") as target:
+                json.dump({
+                    "data_dir": os.path.join(directory, "data"),
+                    "public_dir": os.path.join(directory, "public"),
+                    "repos": ["https://old.example/old.txt"],
+                    "extra_sources": ["https://old.example/extra.txt"],
+                }, target)
+            loaded = config.load(path)
+        self.assertEqual(loaded["repos"], expected)
+        self.assertEqual(loaded["extra_sources"], [])
+
+    def test_extract_decodes_base64_subscription_even_when_header_contains_https(self):
+        import base64
+        body = base64.b64encode((REALITY + "\n" + TROJAN).encode("utf-8")).decode("ascii")
+        subscription = "#profile-web-page-url: https://example.org/profile\n" + body
+        self.assertEqual(collector.extract(subscription), [REALITY, TROJAN])
+
+    def test_source_set_change_discards_old_database_candidates_and_forces_full_scan(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cfg = config.load(None)
+            cfg["data_dir"] = os.path.join(directory, "data")
+            cfg["public_dir"] = os.path.join(directory, "public")
+            os.makedirs(cfg["data_dir"], exist_ok=True)
+            db = DB(os.path.join(cfg["data_dir"], "test.db"))
+            old_server = links.parse(REALITY)
+            db.upsert_seen([old_server])
+            db.set_meta("source_fingerprint", "legacy-source-set")
+            db.set_meta("last_full_refresh_at", int(time.time()))
+
+            with patch("kalan.worker.collector.fetch_all", return_value=[]):
+                worker.run_cycle(cfg, db, Checker(cfg), None, {}, log=lambda *_: None)
+
+            self.assertEqual(db.stats()["total"], 0)
+            self.assertEqual(db.get_meta("last_full_refresh_at"), 0)
+            self.assertEqual(
+                db.get_meta("source_fingerprint"),
+                worker.source_fingerprint(cfg["repos"] + cfg.get("extra_sources", [])),
+            )
 
     def test_low_score_provisional_is_pool_eligible_until_final_result(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -398,16 +454,18 @@ class IncrementalCheckerTests(unittest.TestCase):
         cfg.update({
             "base_port": 21000,
             "batch_size": 20,
-            "parallel_batches": 2,
+            "parallel_batches": 7,
             "batch_port_stride": 32,
         })
         original = Checker(cfg)
         lanes = worker._build_checker_lanes(original, cfg, 20)
         starts = [lane.cfg["base_port"] for lane in lanes]
-        self.assertEqual(starts, [21000, 21032])
+        self.assertEqual(starts, [21000 + index * 32 for index in range(7)])
 
         ranges = [set(range(start, start + 20)) for start in starts]
-        self.assertTrue(ranges[0].isdisjoint(ranges[1]))
+        for index, first in enumerate(ranges):
+            for second in ranges[index + 1:]:
+                self.assertTrue(first.isdisjoint(second))
         self.assertEqual(original.cfg["base_port"], 21000)
 
     def test_checker_lane_port_allocation_rejects_overflow(self):

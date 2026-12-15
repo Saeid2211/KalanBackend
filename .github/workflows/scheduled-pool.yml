@@ -27,7 +27,7 @@ concurrency:
 jobs:
   collect-test-publish:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 90
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -82,14 +82,24 @@ jobs:
           chmod 600 data/keys/private.pem
           cat > config.json <<'JSON'
           {
-            "max_candidates": 400,
-            "incremental_candidates": 60,
-            "full_refresh_candidates": 400,
+            "max_candidates": 1000,
+            "incremental_candidates": 105,
+            "full_refresh_candidates": 1000,
             "full_refresh_hours": 6,
-            "source_parallel": 13,
+            "custom_sources_enabled": false,
+            "repos": [
+              "https://radarhub.top/v2ray.txt",
+              "https://raw.githubusercontent.com/morpheusadam/v2ray-config/main/subs/bundles/best.txt",
+              "https://raw.githubusercontent.com/0xRadikal/Free-v2ray-Configs/main/verified/configs.txt"
+            ],
+            "extra_sources": [],
+            "source_parallel": 3,
+            "source_candidate_quota": 20,
             "source_timeout": 25,
             "batch_size": 20,
-            "parallel": 10,
+            "batch_port_stride": 32,
+            "parallel_batches": 7,
+            "parallel": 5,
             "probe_count": 3,
             "speed_url": "https://speed.cloudflare.com/__down?bytes=5000000",
             "upload_bytes": 262144,

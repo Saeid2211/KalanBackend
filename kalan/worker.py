@@ -1,4 +1,5 @@
 import copy
+import hashlib
 import os
 import queue
 import random
@@ -9,13 +10,40 @@ from concurrent.futures import ThreadPoolExecutor
 from . import collector, publish
 from .checker import Checker
 
+
+def source_fingerprint(urls):
+    # Stable identity for the exact set of upstream feeds.
+    canonical = "\n".join(sorted(set(urls)))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _reset_for_source_change(db, urls, log):
+    # Do not keep testing candidates imported from removed repositories.
+    fingerprint = source_fingerprint(urls)
+    previous = db.get_meta("source_fingerprint")
+    if previous == fingerprint:
+        return False
+
+    old_count = db.stats().get("total", 0)
+    if old_count:
+        db.q("DELETE FROM validation_history")
+        db.q("DELETE FROM history")
+        db.q("DELETE FROM servers")
+
+    db.set_meta("source_fingerprint", fingerprint)
+    db.set_meta("last_full_refresh_at", 0)
+    log("SOURCE_SET_CHANGED sources=%d removed_old_candidates=%d; full rescan forced" % (
+        len(urls), old_count))
+    return True
+
+
 def _build_checker_lanes(checker, cfg, batch_size):
     """Clone the checker into bounded lanes with non-overlapping local ports.
 
     Each lane runs at most one sing-box process at a time. Different lanes use
     disjoint inbound port ranges, so source batches can be checked concurrently.
     """
-    lane_count = max(1, min(int(cfg.get("parallel_batches", 2)), 4))
+    lane_count = max(1, min(int(cfg.get("parallel_batches", 7)), 7))
     base_port = int(cfg.get("base_port", 21000))
     # Each batch contains at most batch_size candidates, so this stride prevents
     # any inbound range from overlapping the next lane's range.
@@ -61,6 +89,7 @@ def _reserve_source_candidates(rows, changed, tested_ids, state, state_lock,
 def run_cycle(cfg, db, checker, priv, status, log=print):
     # KALAN_MANUAL_FULL_RESCAN_V3
     urls = list(dict.fromkeys(list(cfg["repos"]) + list(cfg.get("extra_sources", []))))
+    _reset_for_source_change(db, urls, log)
     source_count = len(urls)
 
     now = time.time()
