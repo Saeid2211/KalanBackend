@@ -3,6 +3,20 @@
   "port": 8787,
   "admin_token": "CHANGE-ME-long-random-string",
   "api_keys": ["CHANGE-ME-app-key"],
-  "interval_minutes": 20,
+  "interval_minutes": 1,
+  "custom_sources_enabled": false,
+  "repos": [
+    "https://radarhub.top/v2ray.txt",
+    "https://raw.githubusercontent.com/morpheusadam/v2ray-config/main/subs/bundles/best.txt",
+    "https://raw.githubusercontent.com/0xRadikal/Free-v2ray-Configs/main/verified/configs.txt"
+  ],
+  "extra_sources": [],
+  "parallel_batches": 7,
+  "parallel": 5,
+  "batch_size": 20,
+  "batch_port_stride": 32,
+  "incremental_candidates": 105,
+  "full_refresh_candidates": 1000,
+  "full_refresh_hours": 6,
   "singbox": "/usr/local/bin/sing-box"
 }

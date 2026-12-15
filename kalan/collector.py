@@ -101,14 +101,26 @@ def _download(url, timeout=25, limit=_MAX_SOURCE_BYTES, headers=None):
 
 
 def extract(text):
-    if "://" not in text:
-        try:
-            text = links.b64(text)
-        except Exception:
-            return []
+    # Metadata headers sometimes contain ordinary https:// URLs. They must not
+    # prevent decoding the base64 body of a subscription.
+    lines = [line.strip().lstrip("\ufeff") for line in text.splitlines()]
+    direct = [line for line in lines if line.startswith(links.SCHEMES)]
+    if direct:
+        return direct
+
+    payload = "\n".join(
+        line for line in lines
+        if line and not line.startswith("#")
+    )
+    if not payload:
+        return []
+    try:
+        decoded = links.b64(payload)
+    except Exception:
+        return []
     return [
         line.strip()
-        for line in text.splitlines()
+        for line in decoded.splitlines()
         if line.strip().startswith(links.SCHEMES)
     ]
 
