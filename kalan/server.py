@@ -130,7 +130,7 @@ def make_handler(cfg, db, status):
                 for r in sources)
             return ("<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
                     "<title>KALAN backend</title>"
-                    "<style>body{font:14px system-ui;background:#0b1030;color:#eef;margin:20px}td,th{padding:6px 10px;border-bottom:1px solid #334;text-align:left}table{border-collapse:collapse;width:100%;margin-bottom:24px}section{margin:18px 0;padding:12px;border:1px solid #334;border-radius:10px}code{color:#8de}</style>"
+                    "<style>body{font:14px system-ui;background:#0b1030;color:#eef;margin:20px}td,th{padding:6px 10px;border-bottom:1px solid #334;text-align:left}table{border-collapse:collapse;width:100%%;margin-bottom:24px}section{margin:18px 0;padding:12px;border:1px solid #334;border-radius:10px}code{color:#8de}</style>"
                     "<h2>KALAN backend · live validation</h2>"
                     "<section><p>servers: %d &middot; alive: %d &middot; pending: %d &middot; last cycle: %s &middot; seq: %s</p>"
                     "<p>Cycle: %.1fs &middot; discovered: %d &middot; tested: %d &middot; stage-1 passed: %d &middot; stage-2: %d &middot; qualified: %d</p>"
