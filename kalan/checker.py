@@ -19,7 +19,7 @@ class Checker:
         self.cfg = cfg
         self.log = log
 
-    KALAN_VALIDATOR_VERSION = 2
+    KALAN_VALIDATOR_VERSION = 3
 
     # ---- hooks (replaced in tests) -------------------------------------------------------------
     def _curl(self, port, url, timeout, upload_file=None):
@@ -171,13 +171,15 @@ class Checker:
                "route": {"rules": rules, "final": "direct", "default_domain_resolver": "local"}}
         return cfg, kept
 
-    def _measure(self, port, upload_file, on_ready=None, item=None, direct_identity=None):
-        """Run all five hard gates. No candidate is announced until every gate passes.
+    def _measure(self, port, upload_file, on_ready=None, item=None,
+                 direct_identity=None, screen_only=False):
+        """Fast screening stage; optionally run the expensive stage for compatibility.
 
-        setup_ms is the elapsed time to the first successful HTTPS response through the
-        exact outbound. It is an end-to-end setup/response measurement, NOT a falsely
-        isolated protocol-handshake duration.
+        Stage 1 proves transport/protocol, independent destination reachability, and
+        a genuine exit identity different from the runner. Stage 2 is intentionally
+        deferred until the entire batch has completed Stage 1.
         """
+        started = time.monotonic()
         c = self.cfg
         targets = list(c.get("targets") or [])
         if not targets:
@@ -185,35 +187,21 @@ class Checker:
         probe_count = max(3, int(c.get("probe_count", 3)))
         identity_url = c.get("identity_url") or "https://www.cloudflare.com/cdn-cgi/trace"
         m = {
-            "validation_version": 2,
-            "gate1_ok": False,
-            "protocol_ok": False,
-            "dest_ok": False,
-            "egress_ok": False,
-            "stability_ok": False,
-            "throughput_ok": False,
-            "qualified": False,
-            "transport_detail": None,
-            "ok_ratio": 0.0,
-            "loss": 1.0,
-            "median_ms": None,
-            "setup_ms": None,
-            "jitter_ms": None,
-            "stability_ratio": 0.0,
-            "stability_successes": 0,
-            "stability_samples": 0,
-            "speed_mbps": None,
-            "upload_mbps": None,
-            "downloaded_bytes": 0,
-            "uploaded_bytes": 0,
-            "direct_ip": None,
-            "exit_ip": None,
-            "exit_country": None,
+            "validation_version": 3,
+            "gate1_ok": False, "protocol_ok": False, "dest_ok": False,
+            "egress_ok": False, "stability_ok": False, "throughput_ok": False,
+            "qualified": False, "screen_passed": False,
+            "transport_detail": None, "ok_ratio": 0.0, "loss": 1.0,
+            "median_ms": None, "setup_ms": None, "jitter_ms": None,
+            "stability_ratio": 0.0, "stability_successes": 0, "stability_samples": 0,
+            "speed_mbps": None, "upload_mbps": None,
+            "downloaded_bytes": 0, "uploaded_bytes": 0,
+            "direct_ip": None, "exit_ip": None, "exit_country": None,
             "failure_stage": "gate1_transport",
         }
 
-        # Gate 1: direct TCP reachability. For Hysteria2, this is deliberately deferred
-        # to its actual QUIC/TLS protocol handshake; UDP socket connect is not proof.
+        # Gate 1: a TCP endpoint must accept every configured connect attempt.
+        # UDP endpoints are deferred to a real sing-box QUIC/TLS request in Gate 2.
         gate1_preflight, transport_detail = self._transport_preflight(item)
         m["transport_detail"] = transport_detail
         is_udp = bool(item and str(item.get("proto", "")).lower() in ("hysteria2", "hy2"))
@@ -221,7 +209,7 @@ class Checker:
             m["failure_detail"] = transport_detail
             return m
 
-        # Gate 2: three successful requests through this exact sing-box outbound.
+        # Gate 2: all repeated HTTPS requests must traverse this exact outbound.
         times = []
         success_count = 0
         for _ in range(probe_count):
@@ -236,14 +224,13 @@ class Checker:
         m["setup_ms"] = times[0] if times else None
         m["jitter_ms"] = statistics.pstdev(times) if len(times) > 1 else (0.0 if times else None)
         m["protocol_ok"] = success_count == probe_count
-        # For UDP, the same successful sing-box QUIC handshake is the transport proof.
         m["gate1_ok"] = bool(gate1_preflight and (not is_udp or m["protocol_ok"]))
         if not m["gate1_ok"] or not m["protocol_ok"]:
             m["failure_stage"] = "gate2_protocol_handshake"
             return m
 
         # Gate 3a: check multiple independent destination providers.
-        target_successes = 1  # targets[0] passed probe_count/probe_count above.
+        target_successes = 1
         target_results = [{"url": targets[0], "ok": True, "samples": probe_count}]
         for url in targets[1:]:
             ok, _elapsed, _rate = self._curl(port, url, c["probe_timeout"])
@@ -256,22 +243,46 @@ class Checker:
             m["failure_stage"] = "gate3_destination_reachability"
             return m
 
-        # Gate 3b: candidate exit IP must be real and differ from the backend's direct IP.
+        # Gate 3b: verify a genuine exit IP, distinct from the validator's own egress.
         if direct_identity is None:
             direct_identity = self._direct_egress_identity(identity_url, c["probe_timeout"])
         direct_ip = direct_identity[0] if direct_identity else None
         exit_ip, country = self._egress_identity(port, identity_url, c["probe_timeout"])
-        m["direct_ip"] = direct_ip
-        m["exit_ip"] = exit_ip
-        m["exit_country"] = country
+        m["direct_ip"], m["exit_ip"], m["exit_country"] = direct_ip, exit_ip, country
         m["egress_ok"] = bool(direct_ip and exit_ip and direct_ip != exit_ip)
         if not m["egress_ok"]:
             m["failure_stage"] = "gate3_egress_identity"
             return m
 
-        # Gate 4: a 30-second stability window with 11 independent proxy requests,
-        # three seconds apart (t=0..30). Every sample must pass; this is not a single
-        # socket held open for 30 seconds. Tests can override the sample count.
+        m["screen_passed"] = True
+        m["screen_elapsed_ms"] = int((time.monotonic() - started) * 1000)
+        m["failure_stage"] = "screen_passed"
+        if screen_only:
+            return m
+        return self._finish_measure(port, upload_file, m, on_ready=on_ready)
+
+    def _finish_measure(self, port, upload_file, screen_metrics, on_ready=None):
+        """Stage 2: strict stability and real download/upload qualification."""
+        c = self.cfg
+        targets = list(c.get("targets") or [])
+        if not targets:
+            targets = ["https://www.gstatic.com/generate_204"]
+        m = dict(screen_metrics or {})
+        if not m.get("screen_passed"):
+            m["failure_stage"] = m.get("failure_stage") or "screen_not_passed"
+            return m
+        deep_started = time.monotonic()
+
+        def finish(stage):
+            m["failure_stage"] = stage
+            m["deep_elapsed_ms"] = int((time.monotonic() - deep_started) * 1000)
+            m["qualified"] = bool(
+                m.get("gate1_ok") and m.get("protocol_ok") and m.get("dest_ok")
+                and m.get("egress_ok") and m.get("stability_ok") and m.get("throughput_ok")
+            )
+            return m
+
+        # Gate 4: a real stability window with independent requests over time.
         duration = max(0.0, float(c.get("stability_seconds", 30)))
         interval = max(0.0, float(c.get("stability_interval_seconds", 3)))
         configured_samples = c.get("stability_samples")
@@ -308,10 +319,10 @@ class Checker:
             and stability_ratio >= float(c.get("stability_min_ratio", 1.0))
         )
         if not m["stability_ok"]:
-            m["failure_stage"] = "gate4_stability"
-            return m
+            m["throughput_ok"] = False
+            return finish("gate4_stability")
 
-        # Gate 5: prove an actual 5 MB download and a small upload, including byte counts.
+        # Gate 5: prove bytes transferred and enforce both speed thresholds.
         expected_download = max(1, int(c.get("download_bytes", 5_000_000)))
         min_download_bytes = int(expected_download * float(c.get("download_min_byte_ratio", 0.90)))
         min_download_mbps = max(0.0, float(c.get("min_download_mbps", 0.5)))
@@ -334,27 +345,24 @@ class Checker:
                 m["upload_mbps"] = up_rate * 8.0 / 1_000_000.0
             upload_ok = (
                 up_ok and uploaded >= int(expected_upload * float(c.get("upload_min_byte_ratio", 0.90)))
-                and m["upload_mbps"] is not None and m["upload_mbps"] >= min_upload_mbps
+                and m.get("upload_mbps") is not None and m["upload_mbps"] >= min_upload_mbps
             )
 
         download_ok = (
             down_ok and downloaded >= min_download_bytes
-            and m["speed_mbps"] is not None and m["speed_mbps"] >= min_download_mbps
+            and m.get("speed_mbps") is not None and m["speed_mbps"] >= min_download_mbps
         )
         m["throughput_ok"] = bool(download_ok and upload_ok)
-        m["qualified"] = bool(
-            m["gate1_ok"] and m["protocol_ok"] and m["dest_ok"] and m["egress_ok"]
-            and m["stability_ok"] and m["throughput_ok"]
-        )
-        m["failure_stage"] = "qualified" if m["qualified"] else "gate5_throughput"
+        if not m["throughput_ok"]:
+            return finish("gate5_throughput")
 
-        # Only now may a fully qualified result be exposed to the worker/publisher.
-        if m["qualified"] and on_ready is not None:
+        result = finish("qualified")
+        if result.get("qualified") and on_ready is not None:
             try:
-                on_ready(dict(m))
+                on_ready(dict(result))
             except Exception as exc:
                 self.log("qualified-result callback failed: %s" % exc)
-        return m
+        return result
 
     def _wait_ports(self, proc, ports, timeout=15):
         end = time.time() + timeout
@@ -370,11 +378,12 @@ class Checker:
 
     # ---- public ------------------------------------------------------------------------------
     def run_batch(self, items, on_progress=None):
-        """Test a batch concurrently.
+        """Run explicit two-stage validation for a complete sing-box batch.
 
-        on_progress(item, metrics, score) fires independently for each proxy as soon
-        as its real-proxy reachability and destination checks have passed. The batch
-        continues running all remaining probes and returns final metrics as before.
+        Every candidate receives Stage 1 before any survivor enters Stage 2. The
+        expensive 30-second stability window and throughput transfers therefore
+        run only for candidates that already passed transport, protocol, destination
+        and exit-identity checks.
         """
         bad = set()
         with tempfile.TemporaryDirectory() as td:
@@ -404,8 +413,31 @@ class Checker:
                 self._wait_ports(proc, [port for _, port in kept])
                 identity_url = self.cfg.get("identity_url") or "https://www.cloudflare.com/cdn-cgi/trace"
                 direct_identity = self._direct_egress_identity(identity_url, self.cfg["probe_timeout"])
+                parallel = max(1, int(self.cfg.get("parallel", 5)))
 
-                def test_one(item, port):
+                # Stage 1: fan out quick, strict checks across every candidate.
+                with ThreadPoolExecutor(max_workers=parallel) as executor:
+                    screen_futures = {
+                        item["id"]: (item, port, executor.submit(
+                            self._measure, port, upload_file, None, item, direct_identity, True
+                        ))
+                        for item, port in kept
+                    }
+                    screened = {}
+                    for sid, (item, port, future) in screen_futures.items():
+                        screened[sid] = (item, port, future.result())
+
+                survivors = [entry for entry in screened.values() if entry[2].get("screen_passed")]
+                out = {
+                    sid: (metrics, 0.0)
+                    for sid, (_item, _port, metrics) in screened.items()
+                    if not metrics.get("screen_passed")
+                }
+                self.log("VALIDATION_STAGE1 passed=%d/%d; stage2_candidates=%d" % (
+                    len(survivors), len(screened), len(survivors)))
+
+                # Stage 2: only screen-passing candidates receive stability and speed tests.
+                def finish_one(item, port, screen_metrics):
                     def ready(metrics):
                         score = scoring.score(metrics, item["proto"], item["link"])
                         if on_progress is not None and score > 0:
@@ -413,18 +445,20 @@ class Checker:
                                 on_progress(item, dict(metrics), score)
                             except Exception as exc:
                                 self.log("progress callback failed for %s: %s" % (item["id"], exc))
-
-                    metrics = self._measure(port, upload_file, on_ready=ready, item=item, direct_identity=direct_identity)
+                    metrics = self._finish_measure(port, upload_file, screen_metrics, on_ready=ready)
                     return metrics, scoring.score(metrics, item["proto"], item["link"])
 
-                with ThreadPoolExecutor(max_workers=self.cfg["parallel"]) as executor:
-                    futures = {
-                        item["id"]: (item, executor.submit(test_one, item, port))
-                        for item, port in kept
-                    }
-                    out = {}
-                    for server_id, (_item, future) in futures.items():
-                        out[server_id] = future.result()
+                if survivors:
+                    with ThreadPoolExecutor(max_workers=parallel) as executor:
+                        deep_futures = {
+                            item["id"]: (item, executor.submit(finish_one, item, port, metrics))
+                            for item, port, metrics in survivors
+                        }
+                        for sid, (_item, future) in deep_futures.items():
+                            out[sid] = future.result()
+                passed = sum(1 for _metrics, score in out.values() if score > 0)
+                self.log("VALIDATION_STAGE2 qualified=%d/%d screened=%d" % (
+                    passed, len(survivors), len(screened)))
                 return out
             finally:
                 proc.terminate()

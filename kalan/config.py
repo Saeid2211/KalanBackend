@@ -21,8 +21,13 @@ DEFAULTS = {
     "interval_minutes": 1,
     "batch_size": 20,
     "parallel": 5,
-    # Two isolated sing-box batch lanes; each lane has its own local port range.
+    # Up to seven isolated sing-box lanes; runtime adapts the active count.
     "parallel_batches": 7,
+    "adaptive_workers": True,
+    "min_concurrent_candidates": 12,
+    "max_concurrent_candidates": 35,
+    "adaptive_recovery_cycles": 2,
+    "max_cycle_seconds": 4500,
     "batch_port_stride": 32,
     "source_parallel": 3,
     "source_candidate_quota": 20,
