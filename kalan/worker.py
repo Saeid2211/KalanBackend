@@ -2,7 +2,6 @@ import copy
 import hashlib
 import os
 import queue
-import random
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -25,6 +24,8 @@ def _reset_for_source_change(db, urls, log):
         return False
 
     old_count = db.stats().get("total", 0)
+    db.q("DELETE FROM server_sources")
+    db.q("DELETE FROM source_health")
     if old_count:
         db.q("DELETE FROM validation_history")
         db.q("DELETE FROM history")
@@ -74,8 +75,9 @@ def _reserve_source_candidates(rows, changed, tested_ids, state, state_lock,
         ]
         eligible.sort(key=lambda row: (
             row["checks"] != 0,
-            row["score"] <= 0,
-            row["last_check"] or 0,
+            row.get("fail_streak", 0) >= 3,
+            row.get("last_ok", 0) or row["last_check"] or 0,
+            -(row.get("source_quality", 0.5) or 0.5),
         ))
         available = max(0, candidate_limit - state["tested_count"])
         take = min(source_quota, available, len(eligible))
@@ -86,8 +88,91 @@ def _reserve_source_candidates(rows, changed, tested_ids, state, state_lock,
         return selected
 
 
+
+def _effective_worker_config(cfg, db, log):
+    """Choose a safe worker shape from CPU/RAM limits and persisted run feedback."""
+    effective = dict(cfg)
+    max_lanes = max(1, min(7, int(cfg.get("parallel_batches", 7))))
+    max_per_lane = max(1, min(8, int(cfg.get("parallel", 5))))
+    hard_max = min(max_lanes * max_per_lane,
+                   max(1, int(cfg.get("max_concurrent_candidates", max_lanes * max_per_lane))))
+    min_total = min(hard_max, max(1, int(cfg.get("min_concurrent_candidates", 12))))
+    cpu_count = max(1, int(os.cpu_count() or 2))
+    memory_cap = hard_max
+    try:
+        with open("/proc/meminfo", "r", encoding="ascii") as source:
+            for line in source:
+                if line.startswith("MemAvailable:"):
+                    available_mb = int(line.split()[1]) // 1024
+                    memory_cap = max(min_total, min(hard_max, available_mb // 220))
+                    break
+    except (OSError, ValueError, IndexError):
+        pass
+
+    state = db.get_meta("adaptive_worker_state", {}) or {}
+    initial_target = hard_max if not bool(cfg.get("adaptive_workers", True)) else max(min_total, cpu_count * 12)
+    target = int(state.get("total", min(hard_max, initial_target)))
+    if not bool(cfg.get("adaptive_workers", True)):
+        target = hard_max
+    target = max(min_total, min(hard_max, memory_cap, target))
+    # Find the largest exact worker factorization under the current resource budget.
+    best = (1, 1)
+    for lanes in range(1, max_lanes + 1):
+        for per_lane in range(1, max_per_lane + 1):
+            if lanes * per_lane <= target and lanes * per_lane > best[0] * best[1]:
+                best = (lanes, per_lane)
+    lanes, per_lane = best
+    effective["parallel_batches"] = lanes
+    effective["parallel"] = per_lane
+    state.update({"total": lanes * per_lane, "lanes": lanes, "per_lane": per_lane,
+                  "max_total": hard_max, "min_total": min_total,
+                  "cpu_count": cpu_count, "memory_cap": memory_cap})
+    log("ADAPTIVE_WORKERS total=%d lanes=%d candidates_per_lane=%d cpu=%d memory_cap=%d" % (
+        lanes * per_lane, lanes, per_lane, cpu_count, memory_cap))
+    return effective, state
+
+
+def _update_adaptive_worker_state(db, state, summary, cfg, log):
+    """Increase concurrency slowly after healthy cycles; back off immediately on runner errors."""
+    state = dict(state or {})
+    total = max(1, int(state.get("total", 1)))
+    maximum = max(total, int(state.get("max_total", total)))
+    minimum = min(maximum, max(1, int(state.get("min_total", 1))))
+    clean = int(state.get("healthy_cycles", 0))
+    reason = "steady"
+    max_cycle_seconds = max(300, int(cfg.get("max_cycle_seconds", 4500)))
+    duration = float(summary.get("duration_seconds", 0))
+    failed_batches = int(summary.get("failed_batches", 0))
+    tested = int(summary.get("tested", 0))
+
+    if failed_batches > 0:
+        total = max(minimum, int(total * 0.80))
+        clean = 0
+        reason = "batch_errors_backoff"
+    elif duration > max_cycle_seconds:
+        total = max(minimum, int(total * 0.85))
+        clean = 0
+        reason = "cycle_time_backoff"
+    elif tested >= 20:
+        clean += 1
+        recovery_cycles = max(2, int(cfg.get("adaptive_recovery_cycles", 2)))
+        if clean >= recovery_cycles and total < maximum:
+            total = min(maximum, total + max(1, int(total * 0.10)))
+            clean = 0
+            reason = "healthy_cycle_scale_up"
+    state.update({"total": total, "healthy_cycles": clean,
+                  "last_reason": reason, "last_duration_seconds": round(duration, 2),
+                  "last_tested": tested, "last_failed_batches": failed_batches,
+                  "updated_at": int(time.time())})
+    db.set_meta("adaptive_worker_state", state)
+    log("ADAPTIVE_NEXT total=%d reason=%s healthy_streak=%d" % (total, reason, clean))
+    return state
+
+
 def run_cycle(cfg, db, checker, priv, status, log=print):
     # KALAN_MANUAL_FULL_RESCAN_V3
+    cycle_started = time.monotonic()
+    worker_cfg, adaptive_state = _effective_worker_config(cfg, db, log)
     urls = list(dict.fromkeys(list(cfg["repos"]) + list(cfg.get("extra_sources", []))))
     _reset_for_source_change(db, urls, log)
     source_count = len(urls)
@@ -116,11 +201,12 @@ def run_cycle(cfg, db, checker, priv, status, log=print):
     source_quota = max(1, min(int(cfg.get("source_candidate_quota", 4)), batch_size))
     publish_lock = threading.RLock()
     state_lock = threading.RLock()
-    state = {"failed_batches": 0, "tested_count": 0}
+    state = {"failed_batches": 0, "tested_count": 0, "screened_count": 0,
+             "deep_count": 0, "qualified_count": 0, "failure_stages": {}}
     tested_ids = set()
     # Bounded checker lanes run independent sing-box processes concurrently.
     # Each lane owns a disjoint local inbound port range.
-    lane_checkers = _build_checker_lanes(checker, cfg, batch_size)
+    lane_checkers = _build_checker_lanes(checker, worker_cfg, batch_size)
     available_lanes = queue.Queue()
     for lane_checker in lane_checkers:
         available_lanes.put(lane_checker)
@@ -190,6 +276,16 @@ def run_cycle(cfg, db, checker, priv, status, log=print):
                 metrics, score = results.get(item["id"], (None, 0.0))
                 db.record(item["id"], metrics, score)
             publish_if_changed()
+        with state_lock:
+            for item in batch:
+                metrics, score = results.get(item["id"], (None, 0.0))
+                if metrics and metrics.get("screen_passed"):
+                    state["screened_count"] += 1
+                    state["deep_count"] += 1
+                stage = (metrics or {}).get("failure_stage", "batch_missing_result")
+                state["failure_stages"][stage] = state["failure_stages"].get(stage, 0) + 1
+                if score > 0:
+                    state["qualified_count"] += 1
         log("checked %d candidates (%s)" % (len(batch), label))
 
     def execute_batch(batch, label):
@@ -203,11 +299,18 @@ def run_cycle(cfg, db, checker, priv, status, log=print):
         if batch:
             pending_futures.append(test_executor.submit(execute_batch, batch, label))
 
-    def on_source(url, source_items, changed):
-        # Persist this source immediately; fetch_all is still downloading other sources.
+    def on_source(url, source_items, changed, source_meta=None):
+        # Track feed reliability even when an endpoint is empty or fell back to cache.
+        source_meta = source_meta or {}
+        source_health = db.record_source_health(
+            url, source_meta, int(source_meta.get("parsed_count", len(source_items))),
+            int(source_meta.get("unique_count", len(source_items))))
+        log("SOURCE_HEALTH status=%s quality=%.3f links=%d parsed=%d unique=%d failures=%d" % (
+            source_health["status"], source_health["quality"], source_health["raw_links"],
+            source_health["parsed"], source_health["unique"], source_health["failure_count"]))
         if not source_items:
             return
-        db.upsert_seen(source_items)
+        db.upsert_seen(source_items, source_url=url)
         rows = db.candidates_for_ids([item["id"] for item in source_items])
         # The collector currently invokes callbacks on its coordinating thread.
         # Keep reservation atomic as a defensive guarantee if that ever changes.
@@ -233,12 +336,8 @@ def run_cycle(cfg, db, checker, priv, status, log=print):
     if remaining:
         rows = db.pick_candidates(candidate_limit + len(already_tested))
         candidates = [row for row in rows if row["id"] not in already_tested][:remaining]
-        random.shuffle(candidates)
-        candidates.sort(key=lambda candidate: (
-            candidate["checks"] != 0,
-            candidate["score"] <= 0,
-            candidate["last_check"] or 0,
-        ))
+        # DB ordering is deterministic and incorporates pool freshness, retry cooldown,
+        # consecutive failures and historical source quality.
         for start in range(0, len(candidates), batch_size):
             batch = candidates[start:start + batch_size]
             with state_lock:
@@ -275,8 +374,28 @@ def run_cycle(cfg, db, checker, priv, status, log=print):
 
     pool = db.top_pool(cfg)
     status["pool_size"] = len(pool)
-    log("cycle done: tested=%d pool=%d removed=%d stats=%s" % (
-        state["tested_count"], len(pool), removed, db.stats()))
+    duration = time.monotonic() - cycle_started
+    with state_lock:
+        summary = {
+            "generated_at": int(time.time()),
+            "duration_seconds": round(duration, 2),
+            "sources": source_count,
+            "discovered_unique": len(parsed),
+            "tested": state["tested_count"],
+            "screen_passed": state["screened_count"],
+            "deep_tested": state["deep_count"],
+            "qualified": state["qualified_count"],
+            "failed_batches": state["failed_batches"],
+            "failure_stages": dict(state["failure_stages"]),
+            "pool_size": len(pool),
+            "removed": removed,
+            "stats": db.stats(),
+        }
+    db.set_meta("last_cycle_metrics", summary)
+    _update_adaptive_worker_state(db, adaptive_state, summary, cfg, log)
+    log("cycle done: tested=%d screen_passed=%d deep=%d qualified=%d pool=%d removed=%d duration=%.1fs stats=%s" % (
+        state["tested_count"], state["screened_count"], state["deep_count"],
+        state["qualified_count"], len(pool), removed, duration, db.stats()))
 
 
 def loop(cfg, db, priv, status, stop, log=print):

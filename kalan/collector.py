@@ -6,6 +6,7 @@ sources to finish downloading.
 """
 import concurrent.futures
 import hashlib
+import inspect
 import json
 import os
 import re
@@ -256,9 +257,11 @@ def fetch_all(cfg, log=print, on_source=None):
                 )
 
             source_items = {}
+            parsed_count = 0
             for line in source_lines:
                 parsed = links.parse(line)
                 if parsed:
+                    parsed_count += 1
                     source_items[parsed["id"]] = parsed
             source_parsed = list(source_items.values())
             results[url] = source_parsed
@@ -267,7 +270,26 @@ def fetch_all(cfg, log=print, on_source=None):
             changed = bool(after_hash and after_hash != before_hashes.get(url))
             if on_source is not None:
                 try:
-                    on_source(url, source_parsed, changed)
+                    source_meta = _load_source_meta(state_file, _source_key(url))
+                    source_meta["parsed_count"] = parsed_count
+                    source_meta["unique_count"] = len(source_parsed)
+                    # Preserve the established public callback contract (3 args).
+                    # The backend worker opts into the optional fourth metadata arg.
+                    try:
+                        parameters = inspect.signature(on_source).parameters.values()
+                        positional = [p for p in parameters if p.kind in (
+                            inspect.Parameter.POSITIONAL_ONLY,
+                            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                        )]
+                        accepts_metadata = (len(positional) >= 4 or any(
+                            p.kind == inspect.Parameter.VAR_POSITIONAL for p in parameters
+                        ))
+                    except (TypeError, ValueError):
+                        accepts_metadata = False
+                    if accepts_metadata:
+                        on_source(url, source_parsed, changed, source_meta)
+                    else:
+                        on_source(url, source_parsed, changed)
                 except Exception as error:
                     log("source callback failed %s: %s" % (url, error))
 

@@ -16,12 +16,20 @@ CREATE TABLE IF NOT EXISTS servers(
   validation_json TEXT);
 CREATE TABLE IF NOT EXISTS validation_history(
   id INTEGER PRIMARY KEY AUTOINCREMENT, server_id TEXT NOT NULL, ts REAL NOT NULL,
-  passed INTEGER NOT NULL, failure_stage TEXT, validation_version INTEGER NOT NULL DEFAULT 2,
+  passed INTEGER NOT NULL, failure_stage TEXT, validation_version INTEGER NOT NULL DEFAULT 3,
   details_json TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS vh_server_ts ON validation_history(server_id,ts);
 CREATE INDEX IF NOT EXISTS vh_ts ON validation_history(ts);
 CREATE TABLE IF NOT EXISTS history(server_id TEXT, ts REAL, ok INTEGER, ping INTEGER, speed REAL, score REAL);
 CREATE INDEX IF NOT EXISTS h_ts ON history(ts);
+CREATE TABLE IF NOT EXISTS server_sources(
+  server_id TEXT NOT NULL, source_url TEXT NOT NULL, first_seen REAL NOT NULL, last_seen REAL NOT NULL,
+  PRIMARY KEY(server_id,source_url));
+CREATE INDEX IF NOT EXISTS ss_source ON server_sources(source_url,last_seen);
+CREATE TABLE IF NOT EXISTS source_health(
+  url TEXT PRIMARY KEY, checked_at REAL NOT NULL, last_success_at REAL, success_count INTEGER DEFAULT 0,
+  failure_count INTEGER DEFAULT 0, last_status TEXT, raw_link_count INTEGER DEFAULT 0,
+  parsed_count INTEGER DEFAULT 0, unique_count INTEGER DEFAULT 0, quality REAL DEFAULT 0.5, changed_at REAL);
 CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
 """
 
@@ -65,7 +73,7 @@ class DB:
             self.c.commit()
             return cur.fetchall()
 
-    def upsert_seen(self, parsed):
+    def upsert_seen(self, parsed, source_url=None):
         now = time.time()
         with self.lock:
             for p in parsed:
@@ -73,35 +81,96 @@ class DB:
                     "INSERT INTO servers(id,link,proto,host,port,name,first_seen,last_seen) VALUES(?,?,?,?,?,?,?,?) "
                     "ON CONFLICT(id) DO UPDATE SET last_seen=excluded.last_seen",
                     (p["id"], p["link"], p["proto"], p["host"], p["port"], p["name"], now, now))
+                if source_url:
+                    self.c.execute(
+                        "INSERT INTO server_sources(server_id,source_url,first_seen,last_seen) VALUES(?,?,?,?) "
+                        "ON CONFLICT(server_id,source_url) DO UPDATE SET last_seen=excluded.last_seen",
+                        (p["id"], source_url, now, now))
             self.c.commit()
 
+    def _candidate_rows(self, sql, args=()):
+        rows = self.q(sql, args)
+        return [dict(row) for row in rows]
+
     def pick_candidates(self, limit):
-        """Never-checked first, then servers currently in the pool (keep them fresh), then oldest-checked."""
-        rows = self.q("SELECT * FROM servers ORDER BY "
-                      "CASE WHEN checks=0 THEN 0 WHEN score>0 THEN 1 ELSE 2 END, last_check ASC LIMIT ?", (limit,))
-        return [dict(r) for r in rows]
+        """Priority queue: refresh qualified pool members, discover new IDs, cool down repeat failures.
+
+        A failed endpoint is not hammered on every five-minute pass. Its retry delay
+        grows with its consecutive failure streak, while established pool members
+        are revalidated before they age out of the signed snapshot.
+        """
+        now = time.time()
+        sql = (
+            "SELECT s.*, COALESCE((SELECT MAX(h.quality) FROM server_sources ss "
+            " JOIN source_health h ON h.url=ss.source_url WHERE ss.server_id=s.id),0.5) AS source_quality "
+            "FROM servers s WHERE s.checks=0 OR s.last_check <= ? - "
+            " CASE WHEN s.fail_streak>=3 THEN 1800 WHEN s.fail_streak=2 THEN 600 "
+            " WHEN s.fail_streak=1 THEN 180 ELSE 0 END "
+            "ORDER BY CASE WHEN s.qualified=1 THEN 0 WHEN s.checks=0 THEN 1 "
+            " WHEN s.fail_streak<3 THEN 2 ELSE 3 END, "
+            "CASE WHEN s.qualified=1 THEN s.last_ok ELSE s.last_check END ASC, "
+            "source_quality DESC, s.score DESC LIMIT ?"
+        )
+        return self._candidate_rows(sql, (now, int(limit)))
 
     def candidates_for_ids(self, ids, limit=None):
-        """Return source-specific rows, prioritizing never-checked and stale entries."""
+        """Return source-specific rows with source quality and cooldown-aware ordering."""
         unique = list(dict.fromkeys(str(value) for value in ids if value))
         if not unique:
             return []
         rows = []
         with self.lock:
-            # Stay below SQLite's parameter limit on older Android/Linux SQLite builds.
             for start in range(0, len(unique), 400):
                 chunk = unique[start:start + 400]
                 marks = ",".join("?" for _ in chunk)
                 found = self.c.execute(
-                    "SELECT * FROM servers WHERE id IN (%s)" % marks, chunk
+                    "SELECT s.*, COALESCE((SELECT MAX(h.quality) FROM server_sources ss "
+                    " JOIN source_health h ON h.url=ss.source_url WHERE ss.server_id=s.id),0.5) AS source_quality "
+                    "FROM servers s WHERE s.id IN (%s)" % marks, chunk
                 ).fetchall()
                 rows.extend(dict(row) for row in found)
         rows.sort(key=lambda row: (
             row["checks"] != 0,
-            row["score"] <= 0,
-            row["last_check"] or 0,
+            row.get("fail_streak", 0) >= 3,
+            row.get("last_ok", 0) or row.get("last_check", 0) or 0,
+            -(row.get("source_quality", 0.5) or 0.5),
         ))
         return rows[:limit] if limit is not None else rows
+
+    def record_source_health(self, url, metadata, parsed_count, unique_count):
+        """Persist source reliability, parse yield and deduplication efficiency."""
+        meta = metadata or {}
+        now = time.time()
+        status = str(meta.get("last_status", "error"))
+        successful = status in ("200", "304")
+        raw_count = max(0, int(meta.get("link_count") or 0))
+        parsed_count = max(0, int(parsed_count))
+        unique_count = max(0, int(unique_count))
+        parse_ratio = min(1.0, parsed_count / float(max(1, raw_count)))
+        unique_ratio = min(1.0, unique_count / float(max(1, raw_count)))
+        with self.lock:
+            old = self.c.execute("SELECT success_count,failure_count FROM source_health WHERE url=?", (url,)).fetchone()
+            successes = (int(old["success_count"]) if old else 0) + (1 if successful else 0)
+            failures = (int(old["failure_count"]) if old else 0) + (0 if successful else 1)
+            reliability = (successes + 1.0) / (successes + failures + 2.0)
+            quality = round(max(0.0, min(1.0, 0.70 * reliability + 0.15 * parse_ratio + 0.15 * unique_ratio)), 4)
+            changed_at = meta.get("changed_at")
+            self.c.execute(
+                "INSERT INTO source_health(url,checked_at,last_success_at,success_count,failure_count,last_status,"
+                "raw_link_count,parsed_count,unique_count,quality,changed_at) VALUES(?,?,?,?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(url) DO UPDATE SET checked_at=excluded.checked_at, "
+                "last_success_at=CASE WHEN excluded.last_status IN ('200','304') "
+                "THEN excluded.last_success_at ELSE source_health.last_success_at END, "
+                "success_count=excluded.success_count,failure_count=excluded.failure_count,"
+                "last_status=excluded.last_status,raw_link_count=excluded.raw_link_count,"
+                "parsed_count=excluded.parsed_count,unique_count=excluded.unique_count,"
+                "quality=excluded.quality,changed_at=COALESCE(excluded.changed_at,source_health.changed_at)",
+                (url, now, now if successful else None, successes, failures, status,
+                 raw_count, parsed_count, unique_count, quality, changed_at),
+            )
+            self.c.commit()
+        return {"quality": quality, "success_count": successes, "failure_count": failures,
+                "status": status, "raw_links": raw_count, "parsed": parsed_count, "unique": unique_count}
 
     def record_progress(self, sid, m, score):
         """Persist a fully qualified early result; provisional means batch finalization only."""
@@ -125,7 +194,7 @@ class DB:
                 "gate1_ok=?, protocol_ok=?, egress_ok=?, stability_ok=?, throughput_ok=?, "
                 "setup_ms=?, stability_ratio=?, direct_ip=COALESCE(?,direct_ip), "
                 "exit_ip=COALESCE(?,exit_ip), exit_country=COALESCE(?,exit_country), "
-                "validation_version=2, validation_json=?, provisional=CASE WHEN checks>0 AND qualified=1 AND provisional=0 THEN 0 ELSE 1 END "
+                "validation_version=3, validation_json=?, provisional=CASE WHEN checks>0 AND qualified=1 AND provisional=0 THEN 0 ELSE 1 END "
                 "WHERE id=?",
                 (now, now, score, int(m.get("median_ms") or 0), int(m.get("jitter_ms") or 0),
                  m.get("loss"), m.get("speed_mbps"), m.get("upload_mbps"), qualified,
@@ -150,7 +219,7 @@ class DB:
                     "score=?, ping=?, jitter=?, loss=?, speed=?, upload=?, dest_ok=1, qualified=1, "
                     "gate1_ok=?, protocol_ok=?, egress_ok=?, stability_ok=?, throughput_ok=?, "
                     "setup_ms=?, stability_ratio=?, direct_ip=?, exit_ip=?, exit_country=?, "
-                    "validation_version=2, validation_json=?, provisional=0 WHERE id=?",
+                    "validation_version=3, validation_json=?, provisional=0 WHERE id=?",
                     (now, now, score, int(m.get("median_ms") or 0), int(m.get("jitter_ms") or 0),
                      m.get("loss"), m.get("speed_mbps"), m.get("upload_mbps"),
                      1 if m.get("gate1_ok") else 0, 1 if m.get("protocol_ok") else 0,
@@ -166,8 +235,17 @@ class DB:
                     "UPDATE servers SET last_check=?, fail_streak=fail_streak+1, checks=checks+1, "
                     "score=CASE WHEN qualified=1 THEN score ELSE 0 END, "
                     "dest_ok=CASE WHEN qualified=1 THEN 1 ELSE 0 END, "
-                    "gate1_ok=?, protocol_ok=?, egress_ok=?, stability_ok=?, throughput_ok=?, "
-                    "setup_ms=?, stability_ratio=?, validation_version=2, validation_json=?, "
+                    # Keep the last fully qualified gate snapshot across a transient
+                    # failed recheck. top_pool() uses these persisted gates to retain
+                    # a still-fresh, previously qualified server until its lease expires.
+                    "gate1_ok=CASE WHEN qualified=1 THEN gate1_ok ELSE ? END, "
+                    "protocol_ok=CASE WHEN qualified=1 THEN protocol_ok ELSE ? END, "
+                    "egress_ok=CASE WHEN qualified=1 THEN egress_ok ELSE ? END, "
+                    "stability_ok=CASE WHEN qualified=1 THEN stability_ok ELSE ? END, "
+                    "throughput_ok=CASE WHEN qualified=1 THEN throughput_ok ELSE ? END, "
+                    "setup_ms=CASE WHEN qualified=1 THEN setup_ms ELSE ? END, "
+                    "stability_ratio=CASE WHEN qualified=1 THEN stability_ratio ELSE ? END, "
+                    "validation_version=3, validation_json=?, "
                     "provisional=0 WHERE id=?",
                     (now, 1 if m and m.get("gate1_ok") else 0, 1 if m and m.get("protocol_ok") else 0,
                      1 if m and m.get("egress_ok") else 0, 1 if m and m.get("stability_ok") else 0,
@@ -181,7 +259,7 @@ class DB:
             self.c.execute(
                 "INSERT INTO validation_history(server_id,ts,passed,failure_stage,validation_version,details_json) "
                 "VALUES(?,?,?,?,?,?)",
-                (sid, now, ok, (m or {}).get("failure_stage"), int((m or {}).get("validation_version") or 2), validation),
+                (sid, now, ok, (m or {}).get("failure_stage"), int((m or {}).get("validation_version") or 3), validation),
             )
             self.c.commit()
 
@@ -229,7 +307,8 @@ class DB:
             " (SELECT AVG(h.passed) FROM validation_history h WHERE h.server_id=s.id AND h.ts>=?) AS recent_reliability, "
             " (SELECT COUNT(DISTINCT CAST(h.ts/21600 AS INTEGER)) FROM validation_history h "
             "  WHERE h.server_id=s.id AND h.ts>=?) AS recent_time_windows "
-            " FROM servers s WHERE s.qualified=1 AND s.dest_ok=1 AND s.score>=? "
+            " FROM servers s WHERE s.qualified=1 AND s.dest_ok=1 AND s.gate1_ok=1 "
+            " AND s.protocol_ok=1 AND s.egress_ok=1 AND s.stability_ok=1 AND s.throughput_ok=1 AND s.score>=? "
             " AND s.last_ok>=? AND s.speed>=? AND s.upload>=?"
             ") AS ranked "
             "ORDER BY CASE WHEN recent_attempts>=3 AND recent_time_windows>=2 "
