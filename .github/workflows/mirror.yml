@@ -1,0 +1,63 @@
+name: Publish pool mirror
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "*/15 * * * *"
+
+permissions:
+  contents: write
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download current signed pool
+        run: |
+          set -e
+          mkdir site
+
+          curl -fsSL --retry 5 \
+            https://saeid2211.github.io/KalanBackend/pool.json \
+            -o site/pool.json
+
+          curl -fsSL --retry 5 \
+            https://saeid2211.github.io/KalanBackend/pool.sig \
+            -o site/pool.sig
+
+          python3 - <<'PY'
+          import json, time
+
+          with open("site/pool.json", encoding="utf-8") as f:
+              data = json.load(f)
+
+          servers = data.get("servers", [])
+          valid_until = int(data.get("valid_until", 0))
+
+          if not servers:
+              raise SystemExit("pool is empty")
+
+          if valid_until <= int(time.time()):
+              raise SystemExit("pool is expired")
+
+          print("servers:", len(servers))
+          print("valid_until:", valid_until)
+          PY
+
+      - name: Publish mirror branch
+        run: |
+          set -e
+
+          git config --global user.name "saeedvpn-mirror"
+          git config --global user.email "saeedvpn-mirror@users.noreply.github.com"
+
+          cd site
+          git init -b mirror
+          git add pool.json pool.sig
+          git commit -m "Update signed pool mirror"
+
+          git remote add origin \
+            "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git"
+
+          git push -f origin mirror
